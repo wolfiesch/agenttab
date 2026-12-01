@@ -6343,7 +6343,7 @@ describe("kept-tab reattach ownership", () => {
     const store = chrome.storage.local.set.bind(chrome.storage.local);
     const set = vi.spyOn(chrome.storage.local, "set").mockImplementation(async (values) => {
       const state = (values as Partial<Record<typeof STATE_KEY, ExtensionState>>)[STATE_KEY];
-      if (state?.tasks[TASK_B]?.tabIds.includes(21)) {
+      if (state?.tasks[TASK_B]?.pendingReattachTabId === 21) {
         Object.assign(tabStore.get(21)!, { windowId: 2, groupId: -1, active: true });
         activeWindowId = 2;
       }
@@ -6359,6 +6359,35 @@ describe("kept-tab reattach ownership", () => {
     expect(move).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
     expect(await ownership.taskIdForTab(21)).toBeNull();
+  });
+
+  test("kept-tab reattach interrupted before validation is never owned or cleaned up on restart", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21]);
+    topDocumentIds.set(21, "kept-document");
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    const store = chrome.storage.local.set.bind(chrome.storage.local);
+    let interruptedState: ExtensionState | undefined;
+    vi.spyOn(chrome.storage.local, "set").mockImplementation(async (values) => {
+      const state = (values as Partial<Record<typeof STATE_KEY, ExtensionState>>)[STATE_KEY];
+      if (state?.tasks[TASK_B]?.pendingReattachTabId === 21) {
+        interruptedState = structuredClone(state);
+        topDocumentIds.set(21, "different-document-same-group");
+      }
+      await store(values);
+    });
+    await expect(ownership.open(TASK_B, reattach(21))).rejects.toMatchObject(unavailable);
+    expect(interruptedState).toBeDefined();
+    await store({ [STATE_KEY]: interruptedState! });
+    resetStateForTest();
+    const restarted = ledger();
+    expect(await restarted.reconcile()).toEqual([]);
+    expect(await restarted.inventory()).toEqual([]);
+    expect(await restarted.taskIdForTab(21)).toBeNull();
+    await restarted.closeTask(TASK_B);
+    expect(removedTabIds).not.toContain(21);
+    expect(tabStore.has(21)).toBe(true);
   });
 
   test("kept-tab reattach cannot mint proof from automatic or global keep-policy retention", async () => {

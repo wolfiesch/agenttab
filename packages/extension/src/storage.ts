@@ -17,6 +17,8 @@ export interface TaskRecord {
   groupId: number | null;
   tabIds: number[];
   createdTabIds: number[];
+  /** A reserved reattach is never in tabIds until its Chrome document has been validated. */
+  pendingReattachTabId?: number;
   color: TaskColor;
   state: TaskState;
   createdAt: number;
@@ -238,6 +240,7 @@ function parseState(value: unknown): ExtensionState | null {
         Array.isArray(task.createdTabIds) &&
         task.createdTabIds.every((tabId) => finiteInteger(tabId))
       )) ||
+      !(task.pendingReattachTabId === undefined || finiteInteger(task.pendingReattachTabId, 1)) ||
       !taskColors.includes(task.color as TaskColor) ||
       !["working", "needs_user", "completed"].includes(String(task.state)) ||
       !finiteInteger(task.createdAt) ||
@@ -255,6 +258,7 @@ function parseState(value: unknown): ExtensionState | null {
     if (
       new Set(tabIds).size !== tabIds.length ||
       (task.groupId === null && tabIds.length > 0) ||
+      (finiteInteger(task.pendingReattachTabId, 1) && tabIds.includes(task.pendingReattachTabId)) ||
       tabIds.some((tabId) => assignedTabIds.has(tabId)) ||
       (task.groupId !== null && assignedGroupIds.has(task.groupId as number))
     ) {
@@ -413,6 +417,10 @@ async function loadInitialState(): Promise<ExtensionState> {
   if (Object.hasOwn(stored, STATE_KEY)) {
     const existing = parseState(stored[STATE_KEY]);
     if (!existing) throw new Error("Persisted AgentTab state is malformed");
+    for (const task of Object.values(existing.tasks)) {
+      // An interrupted claim cannot be resumed without the worker's document watch.
+      delete task.pendingReattachTabId;
+    }
     if (!jsonEquivalent(stored[STATE_KEY], existing)) {
       await chrome.storage.local.set({ [STATE_KEY]: existing });
     }
