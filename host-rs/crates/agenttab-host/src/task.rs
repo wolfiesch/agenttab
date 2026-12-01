@@ -5,6 +5,7 @@ use agenttab_protocol::{
     RPC_PROTOCOL,
 };
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -18,12 +19,21 @@ struct ConnectionTaskState {
     resume_rotation_pending: bool,
 }
 
-#[derive(Debug)]
 pub struct ConnectionContext {
     pub connection_id: Uuid,
     conversation_id: Option<String>,
+    reattach_scope: Option<String>,
     task: Mutex<ConnectionTaskState>,
     cancelled: AtomicBool,
+}
+
+impl std::fmt::Debug for ConnectionContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConnectionContext")
+            .field("connection_id", &self.connection_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ConnectionContext {
@@ -32,6 +42,9 @@ impl ConnectionContext {
         journal: &Arc<Journal>,
         runtime_state: RuntimeState,
     ) -> Result<(Arc<Self>, ConnectionAck), JournalError> {
+        let reattach_scope = init
+            .reattach_capability
+            .map(|capability| format!("{:x}", Sha256::digest(capability.as_bytes())));
         let (resumed_lease, resume_rejection) = match init.resume_capability.as_deref() {
             Some(capability) => match journal.resume_task(capability)? {
                 Some(lease) => (Some(lease), None),
@@ -56,6 +69,7 @@ impl ConnectionContext {
         let context = Arc::new(Self {
             connection_id: ack.connection_id,
             conversation_id: init.conversation_id,
+            reattach_scope,
             task: Mutex::new(ConnectionTaskState {
                 lease: resumed_lease,
                 capability_pending: false,
@@ -66,6 +80,10 @@ impl ConnectionContext {
             cancelled: AtomicBool::new(false),
         });
         Ok((context, ack))
+    }
+
+    pub(crate) fn reattach_scope(&self) -> Option<&str> {
+        self.reattach_scope.as_deref()
     }
 
     pub fn ensure_task(&self, journal: &Journal) -> Result<Uuid, JournalError> {
@@ -190,6 +208,7 @@ mod tests {
             kind: ConnectKind::Connect,
             conversation_id: Some("conversation".into()),
             resume_capability: capability,
+            reattach_capability: None,
         }
     }
 
@@ -201,6 +220,24 @@ mod tests {
             connection_id,
             resume_capability: capability,
         }
+    }
+
+    #[test]
+    fn reattach_scope_hashes_capability_without_acknowledging_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = Arc::new(Journal::open(&temp.path().join("state.sqlite3")).unwrap());
+        let mut message = init(None);
+        let capability = "a".repeat(64);
+        message.reattach_capability = Some(capability.clone());
+        let (connection, ack) =
+            ConnectionContext::negotiate(message, &journal, RuntimeState::Starting).unwrap();
+        let scope = "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb";
+        assert_eq!(connection.reattach_scope(), Some(scope));
+        assert!(!format!("{connection:?}").contains(scope));
+        let ack = ack.value().to_string();
+        assert!(!ack.contains("reattach"));
+        assert!(!ack.contains(&capability));
+        assert!(!ack.contains(scope));
     }
 
     #[test]

@@ -209,6 +209,7 @@ test("every OMP tool exposes a provider-compatible root object schema", () => {
   }
   const open = registered.tools.find((tool) => tool.name === "browser_open");
   expect(stubState(open?.parameters).vocabulary.values).toContain("new_window");
+  expect(stubState(open?.parameters).vocabulary.values).toContain("reattach");
 });
 
 test("OMP schemas accept every field, value, and bound the Pi schemas accept", () => {
@@ -468,7 +469,7 @@ test("OMP forwards handoff notice status, resolve, and dismiss operations", asyn
   ]);
 });
 
-test("default OMP and Pi sessions confirm the initial capability before the next tool call", async () => {
+test("default OMP and Pi sessions confirm task capability and keep reattach scope across finish", async () => {
   for (const runtime of ["omp", "pi"] as const) {
     const root = mkdtempSync(join(tmpdir(), `agenttab-${runtime}-`));
     const endpoint = join(root, "agenttab.sock");
@@ -479,6 +480,7 @@ test("default OMP and Pi sessions confirm the initial capability before the next
       ? "018f22b2-4126-7c1a-8c31-3f45a783da45"
       : "018f22b2-4126-7c1a-8c31-3f45a783da46";
     const conversationIds: unknown[] = [];
+    const reattachCapabilities: unknown[] = [];
     const methods: string[] = [];
     let confirmed = false;
     let activeSocket: Socket | undefined;
@@ -489,6 +491,7 @@ test("default OMP and Pi sessions confirm the initial capability before the next
         for (const value of decoder.push(chunk) as Array<Record<string, unknown>>) {
           if (value.kind === "connect") {
             conversationIds.push(value.conversation_id);
+            reattachCapabilities.push(value.reattach_capability);
             socket.write(encodeFrame({
               protocol: "agenttab.rpc",
               version: 1,
@@ -513,7 +516,9 @@ test("default OMP and Pi sessions confirm the initial capability before the next
               request_id: value.request_id,
               ok: true,
               outcome: "completed",
-              result: value.method === "browser_tabs" ? { tabs: [] } : { tab_id: 1 },
+              result: value.method === "browser_tabs" ? { tabs: [] }
+                : value.method === "agenttab.finish" ? { finished: true, closed_tab_ids: [], retained_tab_ids: [1] }
+                : { tab_id: 1 },
               ...(methods.length === 1
                 ? {
                   task: {
@@ -537,9 +542,13 @@ test("default OMP and Pi sessions confirm the initial capability before the next
       process.env.AGENTTAB_STATE_DIR = join(root, "state");
       delete process.env.AGENTTAB_CONVERSATION_ID;
       const tools: Array<Record<string, unknown>> = [];
+      let switchSession: (() => void | Promise<void>) | undefined;
       const api = {
         ...(runtime === "omp" ? { zod } : {}),
         registerTool: (tool: Record<string, unknown>) => tools.push(tool),
+        on: (event: string, handler: () => void | Promise<void>) => {
+          if (event === "session_before_switch") switchSession = handler;
+        },
       };
       makeExtension()(api as unknown as AgentApi);
       const first = await executeTool(
@@ -552,8 +561,30 @@ test("default OMP and Pi sessions confirm the initial capability before the next
       expect(confirmed).toBe(true);
       const second = await executeTool(tools.find((tool) => tool.name === "browser_tabs"));
       expect(second.details).toMatchObject({ tabs: [] });
-      expect(methods).toEqual(["browser_open", "browser_tabs"]);
-      expect(conversationIds).toEqual([sessionId]);
+      const finish = await executeTool(tools.find((tool) => tool.name === "browser_finish"), { disposition: "keep" });
+      expect(finish.details).toMatchObject({ retained_tab_ids: [1] });
+      const reattached = await executeTool(
+        tools.find((tool) => tool.name === "browser_open"),
+        { mode: "reattach", tab_id: 1 },
+        "call-reattach",
+        { sessionManager: { getSessionId: () => sessionId } },
+      );
+      expect(reattached.details).toMatchObject({ tab_id: 1 });
+      await switchSession?.();
+      const switched = await executeTool(
+        tools.find((tool) => tool.name === "browser_tabs"),
+        {},
+        "call-tabs-after-switch",
+        { sessionManager: { getSessionId: () => sessionId } },
+      );
+      expect(switched.details).toMatchObject({ tabs: [] });
+      expect(methods).toEqual(["browser_open", "browser_tabs", "agenttab.finish", "browser_open", "agenttab.finish", "browser_tabs"]);
+      expect(conversationIds).toEqual([sessionId, sessionId, sessionId]);
+      expect(reattachCapabilities.length).toBe(3);
+      const [firstScope, secondScope, switchedScope] = reattachCapabilities;
+      expect(typeof firstScope === "string" && /^[0-9a-f]{64}$/.test(firstScope)).toBe(true);
+      expect(secondScope === firstScope).toBe(true);
+      expect(typeof switchedScope === "string" && /^[0-9a-f]{64}$/.test(switchedScope) && switchedScope !== firstScope).toBe(true);
     } finally {
       activeSocket?.destroy();
       await new Promise<void>((resolve) => nativeServer.close(() => resolve()));

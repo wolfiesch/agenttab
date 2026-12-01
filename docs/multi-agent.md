@@ -18,17 +18,22 @@ Store the capability only in adapter-owned private state. Never put it in prompt
 
 ## Task-owned tabs and visible groups
 
-Only three paths can grant tab ownership:
+Only these paths can grant tab ownership:
 
 1. AgentTab creates a tab through `browser_open` with `mode: "create"`.
 2. Chrome reports a child tab whose opener is already owned.
 3. The user permits `browser_open` with `mode: "adopt_active"` for the currently active tab.
+4. The same agent session reclaims a tab retained by `browser_finish` via `browser_open({ mode: "reattach", tab_id })`.
 
 AgentTab gives owned tabs a visible task group. The group makes work legible to the user, but group membership alone never grants authority. Manual grouping does not adopt a tab. If Chrome cannot create or preserve the group, creation or adoption fails rather than keeping hidden ownership.
 
 `browser_open` defaults to placing a new tab in the task's existing window. `placement: "new_window"` is intentionally narrower than a general window-control capability: it is accepted only while the task owns no tabs, it always creates an unfocused normal window, and the extension grants ownership from the persisted task record. It cannot focus, resize, move, change, or close an unrelated window. No routine agent operation focuses a tab; only the user's explicit Open tab click on an attention notice focuses that exact tab.
 
 Moving an owned tab out of its task group, ungrouping it, closing it, or finding inconsistent ownership immediately revokes it. Revocation increments the tab generation and rejects queued work before it is dispatched. A child-popup grouping race does not give AgentTab authority to close a user tab.
+
+Reattach checks that the kept tab is unowned, ungrouped, and still displaying the same Chrome document in the same window. It neither focuses nor navigates the tab. Use the returned page revision and take a fresh snapshot before interacting. It cannot recover tabs released before reattach was supported or after a Chrome or extension restart.
+
+OMP, Pi, and MCP supply a private random reattach capability on their Core connections for the life of the adapter session. For direct TypeScript or Python SDK use, generate a 32-byte random secret encoded as lowercase hex and reuse it on each connection in that session (`reattachCapability` or `reattach_capability`, respectively). Keep it out of prompts, tool calls, and logs. A tab ID or conversation ID alone cannot grant access.
 
 ## Ordering and concurrency
 

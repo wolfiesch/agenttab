@@ -14,6 +14,7 @@ import {
   parseEmailCodeFillParams,
   parseSecretReadParams,
   parseSessionSecretReadParams,
+  reattachUnavailable,
   PROFILE_STAGE_TAB_ID,
   type NativeDispatchCommand,
   type NativeOriginPolicy,
@@ -422,6 +423,7 @@ async function dispatch(command: NativeDispatchCommand): Promise<NativeResponse>
           command.task_id,
           command.disposition,
           command.keep_tab_ids,
+          command.reattach_scope,
         );
       if (command.kind === "close_task" || result.finished === true) {
         await handoff.clearForTask(command.task_id);
@@ -491,6 +493,15 @@ async function dispatch(command: NativeDispatchCommand): Promise<NativeResponse>
       throw automationRequired();
     }
     if (command.method === "browser_open") {
+      if (params.mode === "reattach") {
+        const policy = command.origin_policy;
+        if (policy && (policy.allowed_origins.length > 0 || policy.denied_origins.length > 0)) {
+          throw reattachUnavailable();
+        }
+        const opened = await scheduler.enqueueGlobal(() => ownership.open(command.task_id, params))
+          .catch(() => { throw reattachUnavailable(); });
+        return completed(command.request_id, opened);
+      }
       const opened = await scheduler.enqueueGlobal(() => ownership.open(command.task_id, params));
       const settled = await settleOpenedTab(command.task_id, opened, params.mode === "create");
       return completed(
@@ -743,6 +754,7 @@ async function initializeRuntime(): Promise<void> {
     state.automationCleanup.generation,
   );
   scheduler.setInitialPaused(state.paused);
+  if (state.paused || state.automationCleanup.pending) await ownership.clearKeptTabs();
   if (await automationEnabled()) {
     scheduler.restorePermissions();
   } else {
@@ -932,6 +944,7 @@ chrome.tabs.onCreated.addListener((tab: { id?: number; openerTabId?: number }) =
   runAfterStart(() => ownership.adoptOwnedChild(tab));
 });
 chrome.tabs.onRemoved.addListener((removedTabId: number) => {
+  ownership.invalidateKeptTab(removedTabId);
   void targetRefs.forgetTab(removedTabId).catch((error) => {
     console.warn("AgentTab could not drop a closed tab's snapshot refs", error);
   });
@@ -952,7 +965,26 @@ chrome.tabs.onRemoved.addListener((removedTabId: number) => {
     }
   });
 });
+chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+  ownership.invalidateKeptTab(removedTabId);
+  ownership.invalidateKeptTab(addedTabId);
+});
+chrome.webNavigation?.onBeforeNavigate?.addListener((details) => {
+  if (details.frameId === 0 && details.documentLifecycle !== "prerender") {
+    ownership.invalidateKeptTab(details.tabId);
+  }
+});
+chrome.webNavigation?.onCommitted?.addListener((details) => {
+  if (details.frameId === 0 && details.documentLifecycle === "active") {
+    ownership.invalidateKeptTab(details.tabId);
+  }
+});
 chrome.tabs.onUpdated.addListener((updatedTabId, changeInfo) => {
+  if (changeInfo.status === "loading" || changeInfo.discarded === true || typeof changeInfo.url === "string") {
+    ownership.invalidateKeptTab(updatedTabId);
+  } else if (typeof changeInfo.groupId === "number" && changeInfo.groupId >= 0) {
+    ownership.invalidateKeptTab(updatedTabId, changeInfo.groupId);
+  }
   if (
     changeInfo.status !== "loading" &&
     changeInfo.status !== "complete" &&
@@ -992,6 +1024,7 @@ chrome.tabs.onUpdated.addListener((updatedTabId, changeInfo) => {
   });
 });
 const reconcileOwnedTab = (tabId: number): void => {
+  ownership.invalidateKeptTab(tabId);
   runAfterStart(async () => {
     if (!(await ownership.taskIdForTab(tabId)) && !browser.tracksTab(tabId)) return;
     await reconcileOwnership();
@@ -1007,6 +1040,7 @@ chrome.tabGroups.onRemoved.addListener((group: { id?: number }) => {
   });
 });
 chrome.runtime.onStartup.addListener(() => {
+  void ownership.clearKeptTabs();
   // Tab ids restart with the browser, so stored refs from the last session name other tabs.
   void targetRefs.clear().catch((error) => {
     console.warn("AgentTab could not clear the last session's snapshot refs", error);
@@ -1020,7 +1054,7 @@ chrome.permissions.onRemoved.addListener((permissions) => {
   automationCleanupPending = true;
   automationCleanupEpoch += 1;
   const requestedEpoch = automationCleanupEpoch;
-  void persistAutomationCleanupRequest(requestedEpoch)
+  void Promise.all([persistAutomationCleanupRequest(requestedEpoch), ownership.clearKeptTabs()])
     .then(queueAutomationCleanup)
     .catch((error) => {
       scheduleAutomationCleanupRetry();

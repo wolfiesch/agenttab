@@ -1000,6 +1000,7 @@ mod tests {
             kind: agenttab_protocol::ConnectKind::Connect,
             conversation_id: None,
             resume_capability,
+            reattach_capability: None,
         }
     }
 
@@ -1368,6 +1369,7 @@ mod tests {
                 kind: agenttab_protocol::ConnectKind::Connect,
                 conversation_id: None,
                 resume_capability: None,
+                reattach_capability: None,
             })
             .unwrap(),
             CLIENT_TO_HOST_MAX_BYTES,

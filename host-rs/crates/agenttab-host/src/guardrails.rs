@@ -24,6 +24,13 @@ const DELIVERED_UPLOAD_RETENTION: Duration = Duration::from_secs(10 * 60);
 /// exceeds both the delivered-upload retention and the staged-commit lifetime.
 pub(crate) const STALE_UPLOAD_AGE: Duration = Duration::from_secs(15 * 60);
 
+pub(crate) fn reattach_unavailable() -> RpcError {
+    RpcError::new(
+        "reattach_unavailable",
+        "The kept tab is unavailable for reattachment",
+    )
+}
+
 #[derive(Debug, Error)]
 pub enum GuardrailLoadError {
     #[error("I/O error while loading policy: {0}")]
@@ -347,6 +354,11 @@ impl Guardrails {
                 .with_recovery(
                     "Open the URL through browser_open create, or remove the managed origin restriction.",
                 ));
+            }
+            MethodParams::Open(BrowserOpenParams::Reattach { .. })
+                if self.has_origin_constraints() =>
+            {
+                return Err(reattach_unavailable());
             }
             MethodParams::Profile(BrowserProfileParams::SessionsRestore { .. })
                 if self.has_origin_constraints() =>

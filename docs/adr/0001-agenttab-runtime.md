@@ -122,6 +122,7 @@ Ownership can be granted only by:
 1. a tab created by the host for the task
 2. a child tab with an owned `openerTabId`
 3. explicit `browser_open({ mode: "adopt_active" })`
+4. explicit `browser_open({ mode: "reattach", tab_id })` with a private session capability matching the previous task's finish and a retained, unchanged Chrome document
 
 Adoption MUST be visible. It groups the active tab and shows a brief non-blocking indicator. If grouping fails, creation or adoption rolls back with `outcome: "not_started"`. AgentTab MUST NOT retain invisible ownership with `groupId: null`.
 

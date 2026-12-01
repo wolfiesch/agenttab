@@ -11,7 +11,8 @@
         "version": { "const": 1 },
         "kind": { "const": "connect" },
         "conversation_id": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "resume_capability": { "type": "string", "minLength": 32, "maxLength": 64 }
+        "resume_capability": { "type": "string", "minLength": 32, "maxLength": 64 },
+        "reattach_capability": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" }
       },
       "additionalProperties": false
     },

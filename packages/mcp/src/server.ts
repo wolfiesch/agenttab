@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { stdin, stdout } from "node:process";
 import {
   ACT_DIALOG_GUIDANCE,
@@ -161,7 +161,7 @@ const schema = (value: Record<string, unknown>): Record<string, unknown> => {
 export const STANDARD_TOOLS: readonly Tool[] = [
   {
     name: "browser_open",
-    description: `Create a task tab, create an unfocused task-owned window, or explicitly adopt the active tab. ${CHALLENGE_GUIDANCE.summary}`,
+    description: `Create a task tab or unfocused task window, explicitly adopt the active tab, or reattach a tab kept by this session using its tab_id without focusing or navigating it. ${CHALLENGE_GUIDANCE.summary}`,
     inputSchema: schema(openSchema),
   },
   {
@@ -359,11 +359,13 @@ export class McpServer {
       return;
     }
     const conversationId = process.env.AGENTTAB_CONVERSATION_ID;
+    const reattachCapability = randomBytes(32).toString("hex");
     const capabilityStore = createResumeCapabilityStore("mcp", {
       scope: conversationId ?? `session-${randomUUID()}`,
     });
     this.#clientFactory = () => AgentTabClient.connect({
       conversationId,
+      reattachCapability,
       capabilityStore,
     });
   }

@@ -35,6 +35,7 @@ const LEGACY_PREFERENCES_KEY = "chromeBridgePreferences";
 const TASK_A = "018f47b8-2f80-7c20-9c77-f8a38c9e621e";
 const TASK_B = "018f47b8-2f80-7c20-9c77-f8a38c9e621f";
 const TASK_C = "018f47b8-2f80-7c20-9c77-f8a38c9e6220";
+const REATTACH_SCOPE = "a".repeat(64);
 function mintedRef(taskId: string, tabId: number, pageRevision = 1, backendNodeId = 22): string {
   return targetRefs.mint({
     backendNodeId,
@@ -95,6 +96,7 @@ class MockNativePort {
 let persisted: Record<string, unknown>;
 let webNavigationFrames: Array<{ frameId: number; url: string; parentFrameId?: number; documentId?: string }>;
 let webNavigationFramesGate: (() => Promise<void> | undefined) | null;
+let topDocumentIds: Map<number, string>;
 let debuggerCalls: string[];
 let tabStore: Map<number, MockTab>;
 let removedTabIds: number[];
@@ -372,6 +374,7 @@ function installChromeMock(): void {
   webNavigationFrames = [];
   pageAgentDocumentId = PAGE_AGENT_DOCUMENT;
   webNavigationFramesGate = null;
+  topDocumentIds = new Map();
   debuggerCalls = [];
   tabStore = new Map();
   removedTabIds = [];
@@ -536,6 +539,12 @@ function installChromeMock(): void {
         },
       },
       webNavigation: {
+        async getFrame({ tabId, frameId }: { tabId: number; frameId: number }) {
+          const documentId = frameId === 0 ? topDocumentIds.get(tabId) : undefined;
+          return documentId !== undefined && tabStore.has(tabId)
+            ? { documentId, documentLifecycle: "active", errorOccurred: false }
+            : null;
+        },
         onCommitted: { addListener() { } },
         onCompleted: { addListener() { } },
         onErrorOccurred: { addListener() { } },
@@ -727,6 +736,11 @@ function installChromeMock(): void {
         },
       },
       tabGroups: {
+        async get(groupId: number) {
+          const tab = [...tabStore.values()].find((candidate) => candidate.groupId === groupId);
+          if (!tab) throw new Error("No such group");
+          return { id: groupId, windowId: tab.windowId };
+        },
         async update() { },
         onRemoved: {
           addListener(listener: TabGroupRemovedListener) {
@@ -812,6 +826,23 @@ function installChromeMock(): void {
     },
   });
   resetStateForTest();
+}
+
+function enableSessionStorage(): void {
+  const data: Record<string, unknown> = {};
+  Object.assign(chrome.storage, {
+    session: {
+      async get(key: string) {
+        return Object.hasOwn(data, key) ? { [key]: clone(data[key]) } : {};
+      },
+      async set(values: Record<string, unknown>) {
+        Object.assign(data, clone(values));
+      },
+      async remove(key: string) {
+        delete data[key];
+      },
+    },
+  });
 }
 
 async function seedTask(taskId: string, tabIds: number[], groupId = 5): Promise<void> {
@@ -911,6 +942,31 @@ async function sendNativeCloseTask(
   );
   if (!response || typeof response !== "object") throw new Error("native close_task did not produce a response");
   return response as Record<string, unknown>;
+}
+
+async function sendNativeKeep(
+  requestId: string, taskId: string, reattachScope: string,
+): Promise<Record<string, unknown>> {
+  const port = nativePort;
+  if (!port) throw new Error("native port is unavailable");
+  port.receive({
+    protocol: "agenttab.native",
+    version: 1,
+    kind: "finish_task",
+    request_id: requestId,
+    task_id: taskId,
+    disposition: "keep",
+    keep_tab_ids: [],
+    reattach_scope: reattachScope,
+  });
+  let response: Record<string, unknown> | undefined;
+  await waitForCondition(() => port.posted.some((message) => {
+    if (!isRecord(message) || message.kind !== "response" || message.request_id !== requestId) return false;
+    response = message;
+    return true;
+  }));
+  if (!response) throw new Error("native finish_task did not produce a response");
+  return response;
 }
 
 async function sendPopupMessage(message: unknown, sender: PopupMessageSender = POPUP_SENDER): Promise<unknown> {
@@ -6130,6 +6186,119 @@ describe("consequential action staging", () => {
   });
 });
 
+describe("kept-tab reattach ownership", () => {
+  const ledger = () => new OwnershipLedger(new MutationScheduler(), new RevisionTracker(), () => undefined);
+  const reattach = (tabId: number, scope = REATTACH_SCOPE) => ({
+    mode: "reattach", tab_id: tabId, reattach_scope: scope,
+  });
+  const unavailable = { code: "reattach_unavailable", outcome: "not_started" };
+
+  test("kept-tab reattach survives a worker restart, preserves focus, and consumes proof", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21]);
+    tabStore.set(20, { id: 20, windowId: 1, groupId: -1, active: true });
+    topDocumentIds.set(21, "same-top-level-document");
+    expect(await ledger().finishTask(TASK_A, "keep", [], REATTACH_SCOPE)).toEqual({
+      task_id: TASK_A, finished: true, closed_tab_ids: [], retained_tab_ids: [21],
+    });
+    expect(tabStore.get(21)?.groupId).toBe(-1);
+    expect(JSON.stringify(persisted)).not.toContain(REATTACH_SCOPE);
+
+    const ownership = ledger();
+    const getFrame = vi.spyOn(chrome.webNavigation, "getFrame");
+    const group = vi.spyOn(chrome.tabs, "group");
+    const create = vi.spyOn(chrome.tabs, "create");
+    const update = vi.spyOn(chrome.tabs, "update");
+    const move = vi.spyOn(chrome.tabs, "move");
+    await expect(ownership.open(TASK_B, reattach(21, "b".repeat(64)))).rejects.toMatchObject(unavailable);
+    await expect(ownership.open(TASK_B, reattach(999))).rejects.toMatchObject(unavailable);
+    expect(getFrame).not.toHaveBeenCalled();
+    expect(group).not.toHaveBeenCalled();
+
+    expect(await ownership.open(TASK_B, reattach(21))).toMatchObject({
+      tab_id: 21, window_id: 1, group_id: 50, page_revision: expect.any(Number), tab_count: 1,
+    });
+    expect(await ownership.taskIdForTab(21)).toBe(TASK_B);
+    expect(group).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(move).not.toHaveBeenCalled();
+    expect(createdWindowOptions).toEqual([]);
+    expect(focusedWindowUpdates).toEqual([]);
+    expect(tabStore.get(20)?.active).toBe(true);
+    expect(await ownership.finishTask(TASK_B, "auto")).toMatchObject({ retained_tab_ids: [21], closed_tab_ids: [] });
+    await expect(ledger().open(TASK_C, reattach(21))).rejects.toMatchObject(unavailable);
+  });
+
+  test("kept-tab reattach rejects changed documents, groups, windows, pending navigation, and tabs already moved at finish", async () => {
+    enableSessionStorage();
+    const tabs = [21, 22, 23, 24, 25];
+    await seedTask(TASK_A, tabs);
+    for (const tabId of tabs) topDocumentIds.set(tabId, `document-${tabId}`);
+    tabStore.get(25)!.groupId = -1;
+    const ownership = ledger();
+    expect(await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE)).toMatchObject({ retained_tab_ids: tabs });
+    topDocumentIds.set(21, "changed-document-at-the-same-url");
+    tabStore.get(22)!.groupId = 99;
+    tabStore.get(23)!.windowId = 2;
+    tabStore.get(24)!.pendingUrl = "https://example.test/pending";
+    const group = vi.spyOn(chrome.tabs, "group");
+    for (const tabId of tabs) {
+      await expect(ownership.open(TASK_B, reattach(tabId))).rejects.toMatchObject(unavailable);
+    }
+    expect(group).not.toHaveBeenCalled();
+    expect(tabStore.get(22)?.groupId).toBe(99);
+    expect(tabStore.get(23)?.windowId).toBe(2);
+  });
+
+  test("kept-tab reattach never joins a task group in another window", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21]);
+    await seedTask(TASK_B, [22], 6);
+    tabStore.get(22)!.windowId = 2;
+    topDocumentIds.set(21, "document-21");
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    const group = vi.spyOn(chrome.tabs, "group");
+    await expect(ownership.open(TASK_B, reattach(21))).rejects.toMatchObject(unavailable);
+    expect(group).not.toHaveBeenCalled();
+    expect(tabStore.get(22)?.groupId).toBe(6);
+    expect(await ownership.open(TASK_C, reattach(21))).toMatchObject({ tab_id: 21, window_id: 1 });
+  });
+
+  test("kept-tab reattach proof is revoked by browser events, pruning, and lifecycle reset", async () => {
+    enableSessionStorage();
+    const tabs = [21, 22, 23, 24];
+    await seedTask(TASK_A, tabs);
+    for (const tabId of tabs) topDocumentIds.set(tabId, `document-${tabId}`);
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    // The tab briefly joins a human group and is ungrouped again before the next command.
+    ownership.invalidateKeptTab(21, 99);
+    await expect(ownership.open(TASK_B, reattach(21))).rejects.toMatchObject(unavailable);
+    const closed = tabStore.get(22)!;
+    tabStore.delete(22);
+    await ownership.reconcile();
+    tabStore.set(22, closed);
+    await expect(ownership.open(TASK_B, reattach(22))).rejects.toMatchObject(unavailable);
+    await ownership.clearKeptTabs();
+    await expect(ledger().open(TASK_B, reattach(23))).rejects.toMatchObject(unavailable);
+  });
+
+  test("kept-tab reattach proof does not survive a normal adoption followed by a manual keep", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21]);
+    const tab = tabStore.get(21)!;
+    tab.active = true;
+    topDocumentIds.set(21, "document-21");
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    expect(await ownership.open(TASK_B, { mode: "adopt_active" })).toMatchObject({ tab_id: 21 });
+    expect(await ownership.finishTask(TASK_B, "keep")).toMatchObject({ retained_tab_ids: [21] });
+    await expect(ledger().open(TASK_C, reattach(21))).rejects.toMatchObject(unavailable);
+  });
+});
+
 describe("extension entrypoint admission boundaries", () => {
   test("enforces popup sender, permission, pause, handoff, commit, developer, and cleanup gates", async () => {
     const port = new MockNativePort();
@@ -6967,6 +7136,34 @@ describe("extension entrypoint admission boundaries", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    // Exercise trusted native envelopes all the way through dispatch, not just the ledger.
+    enableSessionStorage();
+    topDocumentIds.set(103, "kept-native-document");
+    topDocumentIds.set(105, "kept-until-pause-document");
+    expect(await sendNativeKeep(crypto.randomUUID(), TASK_C, REATTACH_SCOPE)).toMatchObject({
+      outcome: "completed", result: { retained_tab_ids: expect.arrayContaining([103]) },
+    });
+    const keptOpen = { mode: "reattach", tab_id: 103, reattach_scope: REATTACH_SCOPE };
+    expect(await sendNativeCommand(crypto.randomUUID(), TASK_B, "browser_open", keptOpen, {
+      tab_id: 103, allowed_origins: ["https://example.test"], denied_origins: [],
+    })).toMatchObject({ outcome: "not_started", error: { code: "reattach_unavailable" } });
+    expect(await sendNativeCommand(crypto.randomUUID(), TASK_B, "browser_open", keptOpen)).toMatchObject({
+      outcome: "completed", result: { tab_id: 103, url: "https://example.test/next" },
+    });
+    expect(await sendPopupMessage({ kind: "keep_task", task_id: TASK_B, reattach_scope: REATTACH_SCOPE })).toMatchObject({
+      finished: true, retained_tab_ids: [103],
+    });
+    const freshTaskId = crypto.randomUUID();
+    expect(await sendNativeCommand(crypto.randomUUID(), freshTaskId, "browser_open", keptOpen)).toMatchObject({
+      outcome: "not_started", error: { code: "reattach_unavailable" },
+    });
+    expect(await sendPopupMessage({ kind: "pause" })).toMatchObject({ paused: true });
+    expect(await sendPopupMessage({ kind: "resume" })).toMatchObject({ paused: false });
+    expect(await sendNativeCommand(crypto.randomUUID(), freshTaskId, "browser_open", {
+      ...keptOpen, tab_id: 105,
+    })).toMatchObject({ outcome: "not_started", error: { code: "reattach_unavailable" } });
+    expect(JSON.stringify(port.posted)).not.toContain(REATTACH_SCOPE);
   });
 });
 

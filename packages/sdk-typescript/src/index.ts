@@ -66,7 +66,8 @@ export const STANDARD_PRESS_KEYS = [
 export type BrowserOpenParams =
   | { mode: "create"; url?: string; placement?: "task"; background?: boolean }
   | { mode: "create"; url?: string; placement: "new_window"; background?: true }
-  | { mode: "adopt_active" };
+  | { mode: "adopt_active" }
+  | { mode: "reattach"; tab_id: number };
 
 type FrameScoped = { frame_id?: string };
 type Target = ({ ref: string; selector?: never } | { ref?: never; selector: string }) & FrameScoped;
@@ -715,6 +716,8 @@ function capabilityPersistenceError(response: RpcResponse, error: unknown): Agen
 export interface ClientOptions {
   conversationId?: string;
   resumeCapability?: string;
+  /** Private 32-byte hex secret to reuse across connections in one client session. */
+  reattachCapability?: string;
   endpoint?: string;
   connectTimeoutMs?: number;
   requestTimeoutMs?: number;
@@ -897,6 +900,7 @@ async function negotiateConnection(
   timeoutMs: number,
   conversationId: string | undefined,
   resumeCapability: string | undefined,
+  reattachCapability: string | undefined,
 ): Promise<NegotiatedConnection> {
   const deadline = Date.now() + timeoutMs;
   while (true) {
@@ -950,6 +954,7 @@ async function negotiateConnection(
             kind: "connect",
             ...(conversationId ? { conversation_id: conversationId } : {}),
             ...(resumeCapability ? { resume_capability: resumeCapability } : {}),
+            ...(reattachCapability !== undefined ? { reattach_capability: reattachCapability } : {}),
           }));
         };
         socket.once("error", onError);
@@ -1069,14 +1074,14 @@ export class AgentTabClient {
     let attemptedCapability: string | undefined;
     let negotiated: NegotiatedConnection | undefined;
     for (const capability of candidates.length === 0 ? [undefined] : candidates) {
-      const attempt = await negotiateConnection(endpoint, timeoutMs, options.conversationId, capability);
+      const attempt = await negotiateConnection(endpoint, timeoutMs, options.conversationId, capability, options.reattachCapability);
       if (capability && !attempt.connected.resumed) {
         attempt.socket.destroy();
         // A pending candidate is a rotation of the active capability's task, so either one
         // reporting the task closed means nothing remains to resume.
         if (attempt.connected.resume_rejection === "task_closed") {
           await store?.clear();
-          negotiated = await negotiateConnection(endpoint, timeoutMs, options.conversationId, undefined);
+          negotiated = await negotiateConnection(endpoint, timeoutMs, options.conversationId, undefined, options.reattachCapability);
           break;
         }
         if (capability !== activeCapability) continue;

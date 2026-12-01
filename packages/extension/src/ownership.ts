@@ -1,9 +1,12 @@
 import { BoundedChain } from "./bounded";
+import { KeptTabs, type KeptTabProof, type KeptTabWatch } from "./kept-tabs";
+import { isReattachScope, reattachUnavailable } from "./protocol";
 import { MutationScheduler } from "./scheduler";
 import { mutateState, readState, type TaskColor, type TaskRecord } from "./storage";
 import { automationRouteFields } from "./routes";
 import { RevisionTracker } from "./revisions";
 import { removeTabs } from "./tab-removal";
+import { isIntegerInRange } from "./type-guards";
 
 const GROUP_COLORS: readonly TaskColor[] = ["purple", "cyan", "green", "yellow", "orange", "red", "pink", "blue"];
 const NO_GROUP = -1;
@@ -32,8 +35,39 @@ interface TabLike {
   active?: boolean;
   url?: string;
   pendingUrl?: string;
+  status?: string;
   lastAccessed?: number;
   splitViewId?: number;
+}
+
+interface KeptTabObservation {
+  tab: chrome.tabs.Tab;
+  documentId: string;
+}
+
+async function readKeptTab(tabId: number, groupId: number): Promise<KeptTabObservation | undefined> {
+  try {
+    const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+    if (!frame || frame.documentLifecycle !== "active" || frame.errorOccurred || !frame.documentId) return;
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.groupId !== groupId || tab.status !== "complete" || tab.pendingUrl) return;
+    return { tab, documentId: frame.documentId };
+  } catch {
+    // A closed tab or unavailable document is never evidence of a kept tab.
+    return undefined;
+  }
+}
+
+interface ReattachClaim {
+  proof: KeptTabProof;
+  watch: KeptTabWatch;
+}
+
+function matchesKeptTab(
+  observed: KeptTabObservation | undefined, claim: ReattachClaim,
+): observed is KeptTabObservation {
+  return claim.watch.valid && observed !== undefined &&
+    observed.tab.windowId === claim.proof.windowId && observed.documentId === claim.proof.documentId;
 }
 
 function taskColor(taskId: string): TaskColor {
@@ -53,6 +87,7 @@ function groupTitle(task: TaskRecord, developerMode: boolean): string {
 
 export class OwnershipLedger {
   private readonly transitions = new BoundedChain("ownership", OWNERSHIP_OPERATION_HOLD_MS);
+  private readonly keptTabs = new KeptTabs();
   private inventoryTail: Promise<void> = Promise.resolve();
   /**
    * Tasks finished or closed in this service worker. An ownership operation that overran its
@@ -123,8 +158,22 @@ export class OwnershipLedger {
     taskId: string,
     disposition: "auto" | "close" | "keep",
     keepTabIds: readonly number[] = [],
+    reattachScope?: string,
   ): Promise<Record<string, unknown>> {
-    return this.serialize(() => this.finishTaskNow(taskId, disposition, keepTabIds));
+    const generation = this.keptTabs.generation;
+    return this.serialize(() => this.finishTaskNow(taskId, disposition, keepTabIds, reattachScope, generation));
+  }
+
+  invalidateKeptTab(tabId: number, groupId?: number): void {
+    void this.keptTabs.invalidate(tabId, groupId).catch(() => {
+      console.warn("AgentTab could not remove a kept-tab proof");
+    });
+  }
+
+  clearKeptTabs(): Promise<void> {
+    return this.keptTabs.clear().catch(() => {
+      console.warn("AgentTab could not clear kept-tab proofs");
+    });
   }
 
   async setTaskState(
@@ -221,7 +270,7 @@ export class OwnershipLedger {
       tabs.filter((tab) => Number.isInteger(tab.id)).map((tab) => [tab.id as number, tab]),
     );
     const changedTasks: Array<{ taskId: string; count: number; revokedTabIds: number[] }> = [];
-    await mutateState((state) => {
+    const ownedTabIds = await mutateState((state) => {
       for (const task of Object.values(state.tasks)) {
         const revokedTabIds = task.tabIds.filter((tabId) => {
           const tab = byId.get(tabId);
@@ -235,6 +284,14 @@ export class OwnershipLedger {
         task.updatedAt = Date.now();
         changedTasks.push({ taskId: task.taskId, count: task.tabIds.length, revokedTabIds });
       }
+      return new Set(Object.values(state.tasks).flatMap((task) => task.tabIds));
+    });
+    await this.keptTabs.prune((tabId, proof) => {
+      const tab = byId.get(tabId);
+      return tab !== undefined && tab.windowId === proof.windowId && tab.groupId === NO_GROUP &&
+        tab.status === "complete" && !tab.pendingUrl && !ownedTabIds.has(tabId);
+    }).catch(() => {
+      console.warn("AgentTab could not prune kept-tab proofs");
     });
     for (const changed of changedTasks) {
       for (const tabId of changed.revokedTabIds) await this.revisions.remove(tabId);
@@ -277,8 +334,9 @@ export class OwnershipLedger {
 
   private async openNow(taskId: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (params.mode === "adopt_active") return this.adoptActiveNow(taskId);
+    if (params.mode === "reattach") return this.reattachNow(taskId, params);
     if (params.mode !== "create") {
-      throw Object.assign(new Error("browser_open mode must be create or adopt_active"), {
+      throw Object.assign(new Error("browser_open mode must be create, adopt_active, or reattach"), {
         code: "invalid_request",
       });
     }
@@ -328,6 +386,25 @@ export class OwnershipLedger {
       throw error;
     }
     return this.describeTab(createdTabId);
+  }
+
+  private async reattachNow(taskId: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const { tab_id: tabId, reattach_scope: scope } = params;
+    if (!isIntegerInRange(tabId, 1, 2_147_483_647) || !isReattachScope(scope)) throw reattachUnavailable();
+    const watch = this.keptTabs.watch(tabId);
+    if (!watch) throw reattachUnavailable();
+    try {
+      // Do not inspect Chrome's tab or task state before proving the scope.
+      const proof = await this.keptTabs.find(tabId, scope);
+      if (!proof || !watch.valid || !this.scheduler.isAccepting()) throw reattachUnavailable();
+      const opened = await this.grant(taskId, tabId, `Adopted ${taskId.slice(0, 8)}`, false, { proof, watch });
+      if (opened === undefined) throw reattachUnavailable();
+      return opened;
+    } catch {
+      throw reattachUnavailable();
+    } finally {
+      this.keptTabs.unwatch(tabId);
+    }
   }
 
   private async adoptActiveNow(taskId: string): Promise<Record<string, unknown>> {
@@ -473,6 +550,8 @@ export class OwnershipLedger {
     taskId: string,
     disposition: "auto" | "close" | "keep",
     keepTabIds: readonly number[],
+    reattachScope: string | undefined,
+    generation: number,
   ): Promise<Record<string, unknown>> {
     const state = await readState();
     const task = state.tasks[taskId];
@@ -534,23 +613,65 @@ export class OwnershipLedger {
         closedCandidates.push(tabId);
       }
     }
-    for (const tabId of task.tabIds) this.scheduler.revokeTab(tabId);
-    await mutateState((next) => {
-      delete next.tasks[taskId];
-      this.endedTaskIds.add(taskId);
-      for (const [token, staged] of Object.entries(next.stagedCommits)) {
-        if (staged.task_id === taskId) delete next.stagedCommits[token];
+    // Capture the document while the task still owns the tab. Releasing without proof is
+    // intentional when the popup, a legacy client, or an interrupted cleanup makes the request.
+    const candidates = new Map<number, ReattachClaim>();
+    try {
+      if (
+        isReattachScope(reattachScope) && task.groupId !== null && !state.paused &&
+        generation === this.keptTabs.generation && this.scheduler.isAccepting()
+      ) {
+        for (const tabId of retainedTabIds) {
+          if (!requestedRetainedTabIds.has(tabId) || generation !== this.keptTabs.generation) continue;
+          const watch = this.keptTabs.watch(tabId);
+          if (!watch) continue;
+          const observed = await readKeptTab(tabId, task.groupId);
+          if (observed && isIntegerInRange(observed.tab.windowId, 0, 2_147_483_647)) {
+            candidates.set(tabId, {
+              proof: { scope: reattachScope, documentId: observed.documentId, windowId: observed.tab.windowId },
+              watch,
+            });
+          } else {
+            this.keptTabs.unwatch(tabId);
+          }
+        }
       }
-    });
-    for (const tabId of task.tabIds) await this.revisions.remove(tabId);
-    for (const tabId of retainedTabIds) {
-      const tab = (await chrome.tabs.get(tabId).catch(() => null)) as TabLike | null;
-      if (tab && task.groupId !== null && tab.groupId === task.groupId) {
-        await chrome.tabs.ungroup([tabId]).catch(() => undefined);
+      for (const tabId of task.tabIds) this.scheduler.revokeTab(tabId);
+      await mutateState((next) => {
+        const current = next.tasks[taskId];
+        for (const [tabId, candidate] of candidates) {
+          if (
+            next.paused || current?.groupId !== task.groupId || !current?.tabIds.includes(tabId) ||
+            Object.values(next.tasks).some((owner) => owner.taskId !== taskId && owner.tabIds.includes(tabId))
+          ) candidate.watch.valid = false;
+        }
+        delete next.tasks[taskId];
+        this.endedTaskIds.add(taskId);
+        for (const [token, staged] of Object.entries(next.stagedCommits)) {
+          if (staged.task_id === taskId) delete next.stagedCommits[token];
+        }
+      });
+      for (const tabId of task.tabIds) await this.revisions.remove(tabId);
+      for (const tabId of retainedTabIds) {
+        const tab = (await chrome.tabs.get(tabId).catch(() => null)) as TabLike | null;
+        if (tab && task.groupId !== null && tab.groupId === task.groupId) {
+          const ungrouped = await chrome.tabs.ungroup([tabId]).then(() => true, () => false);
+          const candidate = candidates.get(tabId);
+          if (ungrouped && candidate?.watch.valid && tab.windowId === candidate.proof.windowId) {
+            const observed = await readKeptTab(tabId, NO_GROUP);
+            if (matchesKeptTab(observed, candidate) && this.scheduler.isAccepting()) {
+              await this.keptTabs.remember(tabId, candidate.proof, candidate.watch).catch(() => {
+                console.warn("AgentTab could not save a kept-tab proof");
+              });
+            }
+          }
+        }
+        if (chrome.action?.setBadgeText) {
+          await chrome.action.setBadgeText({ tabId, text: "" }).catch(() => undefined);
+        }
       }
-      if (chrome.action?.setBadgeText) {
-        await chrome.action.setBadgeText({ tabId, text: "" }).catch(() => undefined);
-      }
+    } finally {
+      for (const tabId of candidates.keys()) this.keptTabs.unwatch(tabId);
     }
     const removableTabIds: number[] = [];
     for (const tabId of closedCandidates) {
@@ -617,36 +738,57 @@ export class OwnershipLedger {
     return closedTabIds;
   }
 
-  private async grant(taskId: string, tabId: number, name: string, created: boolean): Promise<void> {
-    const before = (await chrome.tabs.get(tabId)) as TabLike;
+  private async grant(
+    taskId: string, tabId: number, name: string, created: boolean, claim?: ReattachClaim,
+  ): Promise<Record<string, unknown> | undefined> {
+    const before = claim ? undefined : (await chrome.tabs.get(tabId)) as TabLike;
     const state = await readState();
     const currentOwner = Object.values(state.tasks).find((task) => task.tabIds.includes(tabId));
+    if (claim && (currentOwner || this.endedTaskIds.has(taskId) || state.paused)) throw reattachUnavailable();
     if (currentOwner && currentOwner.taskId !== taskId) {
       throw Object.assign(new Error("Tab is already owned by another AgentTab task"), {
         code: "ownership_denied",
       });
     }
-    if (currentOwner && currentOwner.groupId === before.groupId && before.groupId !== NO_GROUP) {
+    if (currentOwner && before && currentOwner.groupId === before.groupId && before.groupId !== NO_GROUP) {
       if (created && !currentOwner.createdTabIds.includes(tabId)) {
         await mutateState((next) => {
           const task = next.tasks[taskId];
           if (task && !task.createdTabIds.includes(tabId)) task.createdTabIds.push(tabId);
         });
       }
+      await this.keptTabs.invalidate(tabId);
       await this.revisions.ensure(tabId);
       return;
     }
     if (currentOwner) await this.revokeNow(tabId, "ownership_revoked");
 
-    const refreshed = await readState();
+    const refreshed = currentOwner ? await readState() : state;
     const refreshedTask = refreshed.tasks[taskId];
-    let groupId: number;
-    try {
-      if (refreshedTask?.groupId !== null && refreshedTask?.groupId !== undefined) {
-        groupId = await chrome.tabs.group({ tabIds: [tabId], groupId: refreshedTask.groupId });
-      } else {
-        groupId = await chrome.tabs.group({ tabIds: [tabId] });
+    const existingGroupId = refreshedTask?.groupId ?? undefined;
+    if (claim) {
+      if (existingGroupId !== undefined) {
+        const group = await chrome.tabGroups.get(existingGroupId);
+        if (group.windowId !== claim.proof.windowId) throw reattachUnavailable();
       }
+      if (!matchesKeptTab(await readKeptTab(tabId, NO_GROUP), claim)) {
+        await this.keptTabs.forget(tabId);
+        throw reattachUnavailable();
+      }
+      if (!this.scheduler.isAccepting()) throw reattachUnavailable();
+      claim.watch.grouping = true;
+    }
+    let groupId: number | undefined;
+    let opened: Record<string, unknown> | undefined;
+    try {
+      groupId = await chrome.tabs.group({
+        tabIds: [tabId],
+        ...(existingGroupId !== undefined
+          ? { groupId: existingGroupId }
+          : claim ? { createProperties: { windowId: claim.proof.windowId } } : {}),
+      });
+      const grantedGroupId = groupId;
+      if (claim && existingGroupId !== undefined && grantedGroupId !== existingGroupId) throw reattachUnavailable();
       const previewTask: TaskRecord = refreshedTask ?? {
         taskId,
         name,
@@ -658,17 +800,35 @@ export class OwnershipLedger {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
-      await chrome.tabGroups.update(groupId, {
-        title: groupTitle(previewTask, refreshed.developerMode),
-        color: previewTask.color,
-        collapsed: false,
-      });
-      const grouped = (await chrome.tabs.get(tabId)) as TabLike;
-      if (grouped.groupId !== groupId) throw new Error("Chrome did not preserve the requested tab group");
-      await this.revisions.ensure(tabId);
-      await mutateState((next) => {
+      // Joining an existing group on reattach must not restyle or expand unrelated tabs.
+      if (!claim || existingGroupId === undefined) {
+        await chrome.tabGroups.update(grantedGroupId, {
+          title: groupTitle(previewTask, refreshed.developerMode),
+          color: previewTask.color,
+          collapsed: false,
+        });
+      }
+      const observed = claim ? await readKeptTab(tabId, grantedGroupId) : undefined;
+      if (claim) {
+        if (!matchesKeptTab(observed, claim)) {
+          await this.keptTabs.forget(tabId);
+          throw reattachUnavailable();
+        }
+      } else {
+        const grouped = await chrome.tabs.get(tabId);
+        if (grouped.groupId !== grantedGroupId) throw new Error("Chrome did not preserve the requested tab group");
+      }
+      const pageRevision = await this.revisions.ensure(tabId);
+      // Persist consumption before persisting ownership, including when an ordinary grant wins.
+      if (claim) await this.keptTabs.forget(tabId);
+      else await this.keptTabs.invalidate(tabId);
+      const tabCount = await mutateState((next) => {
+        if (claim && (
+          !claim.watch.valid || (claim.watch.observedGroup !== undefined && claim.watch.observedGroup !== grantedGroupId) ||
+          !this.scheduler.isAccepting() || next.paused || next.tasks[taskId]?.groupId !== refreshedTask?.groupId
+        )) throw reattachUnavailable();
         const conflictingTask = Object.values(next.tasks).find(
-          (task) => task.taskId !== taskId && task.tabIds.includes(tabId),
+          (task) => (claim !== undefined || task.taskId !== taskId) && task.tabIds.includes(tabId),
         );
         if (conflictingTask) {
           throw Object.assign(new Error("Tab ownership changed while grouping"), {
@@ -681,14 +841,31 @@ export class OwnershipLedger {
           });
         }
         const task = next.tasks[taskId] ?? previewTask;
-        task.groupId = groupId;
+        task.groupId = grantedGroupId;
         if (!task.tabIds.includes(tabId)) task.tabIds.push(tabId);
         if (created && !task.createdTabIds.includes(tabId)) task.createdTabIds.push(tabId);
         task.updatedAt = Date.now();
         next.tasks[taskId] = task;
+        return task.tabIds.length;
       });
+      if (claim && (
+        !claim.watch.valid || (claim.watch.observedGroup !== undefined && claim.watch.observedGroup !== grantedGroupId) ||
+        !this.scheduler.isAccepting()
+      )) {
+        // An invalidation during the storage write is still part of this grant, not usable ownership.
+        await this.revokeNow(tabId, "ownership_revoked");
+        throw reattachUnavailable();
+      }
+      if (observed) opened = this.describe(tabId, observed.tab, pageRevision, tabCount);
     } catch (error) {
-      if (before.groupId !== undefined && before.groupId >= 0) {
+      if (claim) {
+        // Roll back only the group we assigned, never a group the human has since chosen.
+        if (groupId !== undefined && (await chrome.tabs.get(tabId).catch(() => null))?.groupId === groupId) {
+          await chrome.tabs.ungroup([tabId]).catch(() => undefined);
+        }
+        throw reattachUnavailable();
+      }
+      if (before?.groupId !== undefined && before.groupId >= 0) {
         await chrome.tabs.group({ tabIds: [tabId], groupId: before.groupId }).catch(() => undefined);
       } else {
         await chrome.tabs.ungroup([tabId]).catch(() => undefined);
@@ -700,9 +877,13 @@ export class OwnershipLedger {
     }
     this.emit("group_membership_changed", {
       task_id: taskId,
-      tab_count: (await readState()).tasks[taskId]?.tabIds.length ?? 0,
+      tab_count: opened?.tab_count ?? (await readState()).tasks[taskId]?.tabIds.length ?? 0,
     });
-    await this.emitInventory();
+    const publication = this.emitInventory();
+    // Ownership is already committed; a failed inventory refresh is not a denial.
+    if (claim) await publication.catch(() => undefined);
+    else await publication;
+    return opened;
   }
 
   private async createTabInDedicatedWindow(url: string): Promise<TabLike> {
@@ -776,14 +957,18 @@ export class OwnershipLedger {
     const tab = (await chrome.tabs.get(tabId)) as TabLike;
     const state = await readState();
     const owner = Object.values(state.tasks).find((task) => task.tabIds.includes(tabId));
+    return this.describe(tabId, tab, await this.revisions.current(tabId), owner?.tabIds.length ?? 0);
+  }
+
+  private describe(tabId: number, tab: TabLike, pageRevision: number, tabCount: number): Record<string, unknown> {
     const url = tab.pendingUrl ?? tab.url ?? "";
     return {
       tab_id: tabId,
       window_id: tab.windowId,
       group_id: tab.groupId,
       url,
-      page_revision: await this.revisions.current(tabId),
-      tab_count: owner?.tabIds.length ?? 0,
+      page_revision: pageRevision,
+      tab_count: tabCount,
       ...automationRouteFields(url),
     };
   }

@@ -188,6 +188,28 @@
         { "$ref": "#/$defs/base" },
         {
           "type": "object",
+          "required": ["kind", "request_id", "task_id", "disposition", "keep_tab_ids"],
+          "properties": {
+            "protocol": {}, "version": {}, "kind": { "const": "finish_task" },
+            "request_id": { "type": "string", "format": "uuid" },
+            "task_id": { "type": "string", "format": "uuid" },
+            "disposition": { "enum": ["auto", "close", "keep"] },
+            "keep_tab_ids": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 1 },
+              "uniqueItems": true
+            },
+            "reattach_scope": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
           "required": ["kind", "request_id", "outcome"],
           "properties": {
             "protocol": {}, "version": {}, "kind": { "const": "response" },

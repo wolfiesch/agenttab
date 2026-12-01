@@ -48,6 +48,7 @@ const schemas: Record<ToolMethod, unknown> = {
       background: Type.Optional(Type.Literal(true)),
     }),
     object({ mode: Type.Literal("adopt_active") }),
+    object({ mode: Type.Literal("reattach"), tab_id: Type.Integer({ minimum: 1, maximum: 2_147_483_647 }) }),
   ]),
   browser_snapshot: Type.Union([
     object({ tab_id: Type.Integer({ minimum: 0 }), mode: Type.Literal("accessibility"), frame_id: Type.Optional(ref()), root_ref: Type.Optional(ref()), max_depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })), max_nodes: Type.Optional(Type.Integer({ minimum: 1, maximum: 5000 })), query: Type.Optional(object({ role: Type.Optional(ref()), name: Type.Optional(selector()) })) }),

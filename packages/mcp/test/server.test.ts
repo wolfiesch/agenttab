@@ -52,10 +52,15 @@ describe("AgentTab MCP surface", () => {
     expect(JSON.stringify(STANDARD_TOOLS.find((tool) => tool.name === "browser_handoff")!.inputSchema)).toContain("challenge_cleared");
   });
 
-  test("browser_open advertises task-owned background window creation", () => {
+  test("browser_open advertises background windows and ID-only reattach", () => {
     const openTool = STANDARD_TOOLS.find((tool) => tool.name === "browser_open")!;
     expect(JSON.stringify(openTool.inputSchema)).toContain("\"new_window\"");
     expect(JSON.stringify(openTool.inputSchema)).toContain("\"background\":{\"const\":true}");
+    const reattach = (openTool.inputSchema.oneOf as Array<Record<string, unknown>>).find(
+      (variant) => (variant.properties as Record<string, { const?: string }>).mode.const === "reattach",
+    );
+    expect(reattach?.required).toEqual(["mode", "tab_id"]);
+    expect(Object.keys(reattach?.properties ?? {})).toEqual(["mode", "tab_id"]);
   });
 
   test("browser_finish advertises provenance-aware cleanup controls", () => {

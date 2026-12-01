@@ -797,6 +797,7 @@ class AgentTabClient:
         *,
         conversation_id: str | None = None,
         resume_capability: str | None = None,
+        reattach_capability: str | None = None,
         endpoint: str | None = None,
         connect_timeout: float = 5.0,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
@@ -827,6 +828,7 @@ class AgentTabClient:
                 address,
                 conversation_id=conversation_id,
                 resume_capability=capability,
+                reattach_capability=reattach_capability,
                 connect_timeout=connect_timeout,
                 request_timeout=request_timeout,
             )
@@ -843,6 +845,7 @@ class AgentTabClient:
                         address,
                         conversation_id=conversation_id,
                         resume_capability=None,
+                        reattach_capability=reattach_capability,
                         connect_timeout=connect_timeout,
                         request_timeout=request_timeout,
                     )
@@ -901,6 +904,7 @@ class AgentTabClient:
         resume_capability: str | None,
         connect_timeout: float,
         request_timeout: float,
+        reattach_capability: str | None = None,
     ) -> tuple[BinaryIO | socket.socket, JsonObject]:
         connect_deadline = time.monotonic() + connect_timeout
         while True:
@@ -936,6 +940,8 @@ class AgentTabClient:
             request["conversation_id"] = conversation_id
         if resume_capability:
             request["resume_capability"] = resume_capability
+        if reattach_capability is not None:
+            request["reattach_capability"] = reattach_capability
         try:
             negotiation_deadline = (
                 time.monotonic() + connect_timeout

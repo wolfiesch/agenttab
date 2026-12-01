@@ -1096,6 +1096,8 @@ class ClientTests(unittest.TestCase):
             server.bind(endpoint)
             server.listen(2)
             attempted: list[object] = []
+            reattach_proofs: list[object] = []
+            reattach_proof = "d" * 64
             ack = {
                 "protocol": "agenttab.rpc",
                 "version": 1,
@@ -1109,7 +1111,9 @@ class ClientTests(unittest.TestCase):
             def serve() -> None:
                 rejected, _ = server.accept()
                 try:
-                    attempted.append(read_frame(rejected).get("resume_capability"))
+                    init = read_frame(rejected)
+                    attempted.append(init.get("resume_capability"))
+                    reattach_proofs.append(init.get("reattach_capability"))
                     rejected.sendall(
                         encode_frame(dict(ack, resume_rejection="task_closed"), 1024 * 1024)
                     )
@@ -1117,15 +1121,20 @@ class ClientTests(unittest.TestCase):
                     rejected.close()
                 fresh, _ = server.accept()
                 accepted.append(fresh)
-                attempted.append(read_frame(fresh).get("resume_capability"))
+                init = read_frame(fresh)
+                attempted.append(init.get("resume_capability"))
+                reattach_proofs.append(init.get("reattach_capability"))
                 fresh.sendall(encode_frame(ack, 1024 * 1024))
 
             worker = threading.Thread(target=serve)
             worker.start()
-            client = AgentTabClient.connect(endpoint=endpoint, capability_store=store)
+            client = AgentTabClient.connect(
+                endpoint=endpoint, capability_store=store, reattach_capability=reattach_proof
+            )
             worker.join(timeout=2)
             self.assertFalse(client.connection["resumed"])
             self.assertEqual(attempted, [confirmed_pending, None])
+            self.assertEqual(reattach_proofs, [reattach_proof, reattach_proof])
             self.assertIsNone(store.load())
             self.assertIsNone(store.load_pending())
             client.close()

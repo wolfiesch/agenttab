@@ -101,6 +101,7 @@ pub trait NativeTransport: Send + Sync {
         _task_id: Uuid,
         _disposition: FinishDisposition,
         _keep_tab_ids: &[u64],
+        _reattach_scope: Option<&str>,
         _timeout: Duration,
     ) -> Result<NativeTaskFinish, NativeError> {
         Err(NativeError::Protocol(
@@ -414,6 +415,7 @@ impl NativeTransport for StdioNative {
         task_id: Uuid,
         disposition: FinishDisposition,
         keep_tab_ids: &[u64],
+        reattach_scope: Option<&str>,
         timeout: Duration,
     ) -> Result<NativeTaskFinish, NativeError> {
         if self.disconnected.load(Ordering::Acquire) {
@@ -429,6 +431,7 @@ impl NativeTransport for StdioNative {
             task_id,
             disposition,
             keep_tab_ids,
+            reattach_scope,
         )) {
             self.pending.lock().remove(&request_id);
             return Err(NativeError::Transport(error.to_string()));
@@ -659,6 +662,7 @@ mod tests {
                     task_id,
                     FinishDisposition::Auto,
                     &[99],
+                    Some("a0".repeat(32).as_str()),
                     Duration::from_secs(5),
                 )
             })
@@ -679,6 +683,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(command["kind"], "finish_task");
+        assert_eq!(command["reattach_scope"], "a0".repeat(32));
         native
             .handle_inbound(json!({
                 "protocol": NATIVE_PROTOCOL,
