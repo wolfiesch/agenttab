@@ -2,7 +2,7 @@ import { BoundedChain } from "./bounded";
 import { KeptTabs, type KeptTabProof, type KeptTabWatch } from "./kept-tabs";
 import { isReattachScope, reattachUnavailable } from "./protocol";
 import { MutationScheduler } from "./scheduler";
-import { mutateState, readState, type TaskColor, type TaskRecord } from "./storage";
+import { mutateState, readState, stageReattach, type TaskColor, type TaskRecord } from "./storage";
 import { automationRouteFields } from "./routes";
 import { RevisionTracker } from "./revisions";
 import { removeTabs } from "./tab-removal";
@@ -406,7 +406,6 @@ export class OwnershipLedger {
     if (!isIntegerInRange(tabId, 1, 2_147_483_647) || !isReattachScope(scope)) throw reattachUnavailable();
     const watch = this.keptTabs.watch(tabId);
     if (!watch) throw reattachUnavailable();
-    let reserved = false;
     try {
       // Do not inspect Chrome's tab or task state before proving the scope.
       const cohort = await this.keptTabs.find(tabId, scope, watch);
@@ -432,38 +431,39 @@ export class OwnershipLedger {
       }
       if (!(await matchesKeptGroup(groupId, windowId, watch.tabIds)) || !watch.valid) throw reattachUnavailable();
       const pageRevision = await this.revisions.ensure(tabId);
-      // Keep the reservation out of tabIds, which is the authority used by actions,
-      // native inventory, startup reconciliation, and task cleanup.
-      const canClaim = (next: Awaited<ReturnType<typeof readState>>, current: TaskRecord | undefined) =>
-        watch.valid && this.scheduler.isAccepting() && !next.paused && !this.endedTaskIds.has(taskId) &&
-        (current?.groupId ?? null) === (destination?.groupId ?? null) &&
-        (current?.tabIds.length ?? 0) === (destination?.tabIds.length ?? 0) &&
-        !current?.tabIds.some((id) => !destination?.tabIds.includes(id)) &&
-        !Object.values(next.tasks).some((task) =>
-          (task.taskId !== taskId && task.groupId === groupId) || task.tabIds.includes(tabId),
-        );
-      await mutateState((next) => {
+      const { observed, tabCount } = await stageReattach((next) => {
         const current = next.tasks[taskId];
-        if (!canClaim(next, current) || current?.pendingReattachTabId !== undefined) throw reattachUnavailable();
+        if (
+          !watch.valid || !this.scheduler.isAccepting() || next.paused || this.endedTaskIds.has(taskId) ||
+          current?.pendingReattachTabId !== undefined || current?.groupId !== destination?.groupId ||
+          current?.tabIds.length !== destination?.tabIds.length ||
+          current?.tabIds.some((id) => !destination?.tabIds.includes(id)) ||
+          Object.values(next.tasks).some((task) =>
+            (task.taskId !== taskId && task.groupId === groupId) || task.tabIds.includes(tabId),
+          )
+        ) throw reattachUnavailable();
         const task = current ?? this.newTask(taskId, `Adopted ${taskId.slice(0, 8)}`, null);
+        // Only tabIds authorize actions, inventory, and task cleanup, even after a worker restart.
         task.pendingReattachTabId = tabId;
         next.tasks[taskId] = task;
-        reserved = true;
-      });
-      const groupStillMatches = watch.valid && await matchesKeptGroup(groupId, windowId, watch.tabIds);
-      const observed = groupStillMatches ? await readKeptTab(tabId, groupId) : undefined;
-      if (!matchesKeptTab(observed, proof)) throw reattachUnavailable();
-      await this.keptTabs.forget(tabId);
-      const tabCount = await mutateState((next) => {
+      }, async (next) => {
         const task = next.tasks[taskId];
-        if (task?.pendingReattachTabId !== tabId || !canClaim(next, task)) throw reattachUnavailable();
+        const groupStillMatches = watch.valid && await matchesKeptGroup(groupId, windowId, watch.tabIds);
+        if (!groupStillMatches) throw reattachUnavailable();
+        await this.keptTabs.forget(tabId);
+        const observed = await readKeptTab(tabId, groupId);
+        if (
+          !matchesKeptTab(observed, proof) || !watch.valid ||
+          !this.scheduler.isAccepting() || this.endedTaskIds.has(taskId)
+        ) throw reattachUnavailable();
+        // Admission occurs here, after the reservation write and Chrome validation. The
+        // storage gate hides ownership from callers until the final local write succeeds.
         delete task.pendingReattachTabId;
         task.groupId = groupId;
         task.tabIds.push(tabId);
         task.updatedAt = Date.now();
-        return task.tabIds.length;
+        return { observed, tabCount: task.tabIds.length };
       });
-      reserved = false;
       this.emit("group_membership_changed", { task_id: taskId, tab_count: tabCount });
       // A failed inventory refresh cannot undo committed ownership.
       await this.emitInventory().catch(() => undefined);
@@ -471,12 +471,6 @@ export class OwnershipLedger {
     } catch {
       throw reattachUnavailable();
     } finally {
-      if (reserved) {
-        await mutateState((next) => {
-          const task = next.tasks[taskId];
-          if (task?.pendingReattachTabId === tabId) delete task.pendingReattachTabId;
-        }).catch(() => undefined);
-      }
       this.keptTabs.unwatch(tabId);
     }
   }

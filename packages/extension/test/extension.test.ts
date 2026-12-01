@@ -6361,7 +6361,7 @@ describe("kept-tab reattach ownership", () => {
     expect(await ownership.taskIdForTab(21)).toBeNull();
   });
 
-  test("kept-tab reattach interrupted before validation is never owned or cleaned up on restart", async () => {
+  test("kept-tab reattach rechecks after persistence and hides interrupted claims from cleanup and restart", async () => {
     enableSessionStorage();
     await seedTask(TASK_A, [21]);
     topDocumentIds.set(21, "kept-document");
@@ -6369,16 +6369,19 @@ describe("kept-tab reattach ownership", () => {
     await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
     const store = chrome.storage.local.set.bind(chrome.storage.local);
     let interruptedState: ExtensionState | undefined;
+    let concurrentInventory: ReturnType<OwnershipLedger["inventory"]> | undefined;
     vi.spyOn(chrome.storage.local, "set").mockImplementation(async (values) => {
       const state = (values as Partial<Record<typeof STATE_KEY, ExtensionState>>)[STATE_KEY];
+      await store(values);
       if (state?.tasks[TASK_B]?.pendingReattachTabId === 21) {
         interruptedState = structuredClone(state);
+        concurrentInventory = ledger().inventory();
         topDocumentIds.set(21, "different-document-same-group");
       }
-      await store(values);
     });
     await expect(ownership.open(TASK_B, reattach(21))).rejects.toMatchObject(unavailable);
     expect(interruptedState).toBeDefined();
+    expect(await concurrentInventory).toEqual([]);
     await store({ [STATE_KEY]: interruptedState! });
     resetStateForTest();
     const restarted = ledger();
