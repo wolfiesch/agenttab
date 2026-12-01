@@ -524,7 +524,10 @@ impl Runtime {
                     task_id,
                     disposition,
                     &keep_tab_ids,
-                    connection.reattach_scope(),
+                    connection.reattach_scope().filter(|_| {
+                        self.native.supports_kept_tab_reattach()
+                            && !self.guardrails.has_origin_constraints()
+                    }),
                     CLOSE_TASK_TIMEOUT,
                 ) {
                     Err(error) => native_cleanup_failure(&request.request_id, error),
@@ -641,6 +644,7 @@ impl Runtime {
         ) {
             let scope = connection
                 .reattach_scope()
+                .filter(|_| self.native.supports_kept_tab_reattach())
                 .ok_or_else(reattach_unavailable)
                 .and_then(|scope| {
                     self.guardrails
@@ -1076,6 +1080,9 @@ impl Runtime {
                 "state": self.lifecycle.state(),
                 "protocol_version": PROTOCOL_VERSION,
                 "task_id": task_id,
+                // This advertises Core's private binding frame, not the availability of
+                // any tab. Native negotiation and origin policy still gate admission.
+                "reattach_binding": true,
             }),
         )
     }
@@ -2789,6 +2796,10 @@ mod tests {
         }
     }
     impl NativeTransport for FakeNative {
+        fn supports_kept_tab_reattach(&self) -> bool {
+            true
+        }
+
         fn dispatch(
             &self,
             _connection_id: Uuid,
@@ -2991,7 +3002,6 @@ mod tests {
                 kind: ConnectKind::Connect,
                 conversation_id: None,
                 resume_capability: None,
-                reattach_capability: None,
             })
             .unwrap();
         (temp, runtime, connection)
@@ -3016,7 +3026,6 @@ mod tests {
                 kind: ConnectKind::Connect,
                 conversation_id: None,
                 resume_capability: None,
-                reattach_capability: None,
             })
             .unwrap();
         (temp, runtime, connection)
@@ -3054,24 +3063,27 @@ mod tests {
                 kind: ConnectKind::Connect,
                 conversation_id: None,
                 resume_capability: None,
-                reattach_capability: None,
             })
             .unwrap();
         (temp, runtime, connection, upload_root)
     }
 
-    fn reattach_connection_init(
+    fn reattach_connection(
+        runtime: &Runtime,
         capability: &str,
         resume_capability: Option<&str>,
-    ) -> ConnectionInit {
-        ConnectionInit {
-            protocol: RPC_PROTOCOL.into(),
-            version: PROTOCOL_VERSION,
-            kind: ConnectKind::Connect,
-            conversation_id: None,
-            resume_capability: resume_capability.map(str::to_owned),
-            reattach_capability: Some(capability.into()),
-        }
+    ) -> (Arc<ConnectionContext>, ConnectionAck) {
+        let (connection, ack) = runtime
+            .connect(ConnectionInit {
+                protocol: RPC_PROTOCOL.into(),
+                version: PROTOCOL_VERSION,
+                kind: ConnectKind::Connect,
+                conversation_id: None,
+                resume_capability: resume_capability.map(str::to_owned),
+            })
+            .unwrap();
+        assert!(connection.bind_reattach_capability(capability));
+        (connection, ack)
     }
 
     fn reattach_request() -> Value {
@@ -3098,9 +3110,7 @@ mod tests {
             native.clone(),
             r#"{"allowed_origins":["https://allowed.test"]}"#,
         );
-        let (capable, _) = managed
-            .connect(reattach_connection_init(&"a".repeat(64), None))
-            .unwrap();
+        let (capable, _) = reattach_connection(&managed, &"a".repeat(64), None);
         let denied = managed.handle(&capable, reattach_request());
         assert_eq!(denied["outcome"], "not_started");
         assert_eq!(denied["error"], rejected["error"]);
@@ -3109,13 +3119,29 @@ mod tests {
     }
 
     #[test]
+    fn reattach_unavailable_on_unadvertised_native_transport() {
+        let native = Arc::new(ScriptedNative {
+            calls: AtomicUsize::new(0),
+            last_params: Mutex::new(None),
+            outcome: Outcome::Completed,
+            result: Some(json!({"tab_id": 41})),
+            error: None,
+        });
+        let (_temp, runtime, _) = connected_runtime(native.clone());
+        let (connection, _) = reattach_connection(&runtime, &"a".repeat(64), None);
+        let denied = runtime.handle(&connection, reattach_request());
+        assert_eq!(denied["outcome"], "not_started");
+        assert_eq!(denied["error"]["code"], "reattach_unavailable");
+        assert!(connection.task_id().unwrap().is_none());
+        assert_eq!(native.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn reattach_scope_only_reaches_native_open_and_finish() {
         let native = FakeNative::normal();
         let (temp, runtime, _) = connected_runtime(native.clone());
         let capability = "a".repeat(64);
-        let (connection, _) = runtime
-            .connect(reattach_connection_init(&capability, None))
-            .unwrap();
+        let (connection, _) = reattach_connection(&runtime, &capability, None);
         let scope = connection.reattach_scope().unwrap();
         let opened = runtime.handle(&connection, reattach_request());
         assert_eq!(opened["outcome"], "completed");
@@ -3179,9 +3205,7 @@ mod tests {
     fn reattach_replay_is_bound_to_the_connection_scope() {
         let native = FakeNative::normal();
         let (_temp, runtime, _) = connected_runtime(native.clone());
-        let (connection, _) = runtime
-            .connect(reattach_connection_init(&"a".repeat(64), None))
-            .unwrap();
+        let (connection, _) = reattach_connection(&runtime, &"a".repeat(64), None);
         let request = reattach_request();
         let opened = runtime.handle(&connection, request.clone());
         assert_eq!(opened["outcome"], "completed");
@@ -3193,12 +3217,8 @@ mod tests {
         );
         assert_eq!(native.calls.load(Ordering::Relaxed), 1);
 
-        let (resumed, ack) = runtime
-            .connect(reattach_connection_init(
-                &"b".repeat(64),
-                Some(resume_capability),
-            ))
-            .unwrap();
+        let (resumed, ack) =
+            reattach_connection(&runtime, &"b".repeat(64), Some(resume_capability));
         assert!(ack.resumed);
         assert_eq!(resumed.task_id().unwrap(), connection.task_id().unwrap());
         confirm_new_capability(&runtime, &resumed, ack.resume_capability.unwrap());
@@ -3875,7 +3895,6 @@ mod tests {
                 kind: ConnectKind::Connect,
                 conversation_id: None,
                 resume_capability: None,
-                reattach_capability: None,
             })
             .unwrap();
         let response = runtime.handle(
@@ -3929,7 +3948,6 @@ mod tests {
                 kind: ConnectKind::Connect,
                 conversation_id: None,
                 resume_capability: None,
-                reattach_capability: None,
             })
             .unwrap();
         own_tab(&runtime, &connection, 7);
@@ -5482,7 +5500,6 @@ mod tests {
                 kind: ConnectKind::Connect,
                 conversation_id: None,
                 resume_capability: None,
-                reattach_capability: None,
             })
             .unwrap();
         own_tab(&runtime, &connection, 7);
@@ -5783,7 +5800,6 @@ mod tests {
                     kind: ConnectKind::Connect,
                     conversation_id: None,
                     resume_capability: None,
-                    reattach_capability: None,
                 })
                 .unwrap();
             own_tab(&runtime, &connection, 7);

@@ -15,7 +15,7 @@ import { RevisionTracker } from "../src/revisions";
 import { automationRoute, normalizeRestrictedOriginError } from "../src/routes";
 import { MutationScheduler } from "../src/scheduler";
 import { IdempotentStartup, STARTUP_OPERATION_TIMEOUT_MS, StartupOperationQueue } from "../src/startup";
-import { mutateState, readState, resetStateForTest, STATE_KEY } from "../src/storage";
+import { mutateState, readState, resetStateForTest, STATE_KEY, type ExtensionState } from "../src/storage";
 import { isRecord } from "../src/type-guards";
 import { targetRefs } from "../src/target-resolution";
 import { fillEmailCodeInPage } from "../src/email-code-page";
@@ -596,6 +596,7 @@ function installChromeMock(): void {
           tabQueryCount += 1;
           let tabs = [...tabStore.values()];
           if (typeof query.windowId === "number") tabs = tabs.filter((tab) => tab.windowId === query.windowId);
+          if (typeof query.groupId === "number") tabs = tabs.filter((tab) => tab.groupId === query.groupId);
           if (query.active === true) tabs = tabs.filter((tab) => tab.active);
           return clone(tabs);
         },
@@ -4880,7 +4881,7 @@ describe("native bridge transport", () => {
       protocol: "agenttab.native",
       version: 1,
       kind: "hello",
-      extension_version: "2.0.0",
+      extension_version: "2.0.0+kept-tab-reattach-v1",
       inventory: [{
         tab_id: 44,
         window_id: 1,
@@ -6201,7 +6202,7 @@ describe("kept-tab reattach ownership", () => {
     expect(await ledger().finishTask(TASK_A, "keep", [], REATTACH_SCOPE)).toEqual({
       task_id: TASK_A, finished: true, closed_tab_ids: [], retained_tab_ids: [21],
     });
-    expect(tabStore.get(21)?.groupId).toBe(-1);
+    expect(tabStore.get(21)?.groupId).toBe(5);
     expect(JSON.stringify(persisted)).not.toContain(REATTACH_SCOPE);
 
     const ownership = ledger();
@@ -6210,16 +6211,23 @@ describe("kept-tab reattach ownership", () => {
     const create = vi.spyOn(chrome.tabs, "create");
     const update = vi.spyOn(chrome.tabs, "update");
     const move = vi.spyOn(chrome.tabs, "move");
+    const ungroup = vi.spyOn(chrome.tabs, "ungroup");
+    const restyle = vi.spyOn(chrome.tabGroups, "update");
+    const reload = vi.spyOn(chrome.tabs, "reload");
     await expect(ownership.open(TASK_B, reattach(21, "b".repeat(64)))).rejects.toMatchObject(unavailable);
     await expect(ownership.open(TASK_B, reattach(999))).rejects.toMatchObject(unavailable);
     expect(getFrame).not.toHaveBeenCalled();
     expect(group).not.toHaveBeenCalled();
 
     expect(await ownership.open(TASK_B, reattach(21))).toMatchObject({
-      tab_id: 21, window_id: 1, group_id: 50, page_revision: expect.any(Number), tab_count: 1,
+      tab_id: 21, window_id: 1, group_id: 5, page_revision: expect.any(Number), tab_count: 1,
     });
     expect(await ownership.taskIdForTab(21)).toBe(TASK_B);
-    expect(group).toHaveBeenCalledTimes(1);
+    expect(await ownership.inventory()).toMatchObject([{ tab_id: 21, group_id: 5, task_id: TASK_B }]);
+    expect(group).not.toHaveBeenCalled();
+    expect(ungroup).not.toHaveBeenCalled();
+    expect(restyle).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
     expect(move).not.toHaveBeenCalled();
@@ -6227,23 +6235,28 @@ describe("kept-tab reattach ownership", () => {
     expect(focusedWindowUpdates).toEqual([]);
     expect(tabStore.get(20)?.active).toBe(true);
     expect(await ownership.finishTask(TASK_B, "auto")).toMatchObject({ retained_tab_ids: [21], closed_tab_ids: [] });
+    expect(tabStore.get(21)?.groupId).toBe(-1);
     await expect(ledger().open(TASK_C, reattach(21))).rejects.toMatchObject(unavailable);
   });
 
   test("kept-tab reattach rejects changed documents, groups, windows, pending navigation, and tabs already moved at finish", async () => {
     enableSessionStorage();
-    const tabs = [21, 22, 23, 24, 25];
-    await seedTask(TASK_A, tabs);
-    for (const tabId of tabs) topDocumentIds.set(tabId, `document-${tabId}`);
-    tabStore.get(25)!.groupId = -1;
     const ownership = ledger();
-    expect(await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE)).toMatchObject({ retained_tab_ids: tabs });
-    topDocumentIds.set(21, "changed-document-at-the-same-url");
-    tabStore.get(22)!.groupId = 99;
-    tabStore.get(23)!.windowId = 2;
-    tabStore.get(24)!.pendingUrl = "https://example.test/pending";
     const group = vi.spyOn(chrome.tabs, "group");
-    for (const tabId of tabs) {
+    for (const [index, field] of ["document", "group", "window", "pending", "movedBeforeKeep"].entries()) {
+      const tabId = 21 + index;
+      const groupId = 5 + index;
+      const originalTask = crypto.randomUUID();
+      await seedTask(originalTask, [tabId], groupId);
+      const tab = tabStore.get(tabId)!;
+      topDocumentIds.set(tabId, `document-${tabId}`);
+      if (field === "movedBeforeKeep") tab.groupId = -1;
+      expect(await ownership.finishTask(originalTask, "keep", [], REATTACH_SCOPE))
+        .toMatchObject({ retained_tab_ids: [tabId] });
+      if (field === "document") topDocumentIds.set(tabId, "changed-document-at-the-same-url");
+      if (field === "group") tab.groupId = 99;
+      if (field === "window") tab.windowId = 2;
+      if (field === "pending") tab.pendingUrl = "https://example.test/pending";
       await expect(ownership.open(TASK_B, reattach(tabId))).rejects.toMatchObject(unavailable);
     }
     expect(group).not.toHaveBeenCalled();
@@ -6266,23 +6279,186 @@ describe("kept-tab reattach ownership", () => {
     expect(await ownership.open(TASK_C, reattach(21))).toMatchObject({ tab_id: 21, window_id: 1 });
   });
 
-  test("kept-tab reattach proof is revoked by browser events, pruning, and lifecycle reset", async () => {
+  test("kept-tab reattach only grants the exact requested tab within a kept cohort", async () => {
     enableSessionStorage();
-    const tabs = [21, 22, 23, 24];
-    await seedTask(TASK_A, tabs);
-    for (const tabId of tabs) topDocumentIds.set(tabId, `document-${tabId}`);
+    await seedTask(TASK_A, [21, 22]);
+    topDocumentIds.set(21, "document-21");
+    topDocumentIds.set(22, "document-22");
     const ownership = ledger();
     await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
-    // The tab briefly joins a human group and is ungrouped again before the next command.
-    ownership.invalidateKeptTab(21, 99);
+    const group = vi.spyOn(chrome.tabs, "group");
+    expect(await ownership.open(TASK_B, reattach(21))).toMatchObject({ tab_id: 21, group_id: 5, tab_count: 1 });
+    expect(await ownership.inventory()).toMatchObject([{ tab_id: 21, task_id: TASK_B }]);
+    await expect(ownership.assertOwned(TASK_B, 22)).rejects.toMatchObject({ code: "ownership_denied" });
+    await expect(ownership.open(TASK_C, reattach(22))).rejects.toMatchObject(unavailable);
+    expect(await ownership.open(TASK_B, reattach(22))).toMatchObject({ tab_id: 22, group_id: 5, tab_count: 2 });
+    expect(group).not.toHaveBeenCalled();
+  });
+
+  test("kept-tab reattach supports explicit re-keep of part of a cohort by the same scope", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21, 22]);
+    topDocumentIds.set(21, "document-21");
+    topDocumentIds.set(22, "document-22");
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    await ownership.open(TASK_B, reattach(21));
+    const ungroup = vi.spyOn(chrome.tabs, "ungroup");
+    await ownership.finishTask(TASK_B, "keep", [], REATTACH_SCOPE);
+    await expect(ledger().open(TASK_C, reattach(22, "b".repeat(64)))).rejects.toMatchObject(unavailable);
+    const resumed = ledger();
+    expect(await resumed.open(TASK_C, reattach(22))).toMatchObject({ tab_id: 22, group_id: 5, tab_count: 1 });
+    expect(await resumed.open(TASK_C, reattach(21))).toMatchObject({ tab_id: 21, group_id: 5, tab_count: 2 });
+    expect(ungroup).not.toHaveBeenCalled();
+  });
+
+  test("kept-tab reattach rejects a Split View peer outside the exact cohort without editing Chrome", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21]);
+    topDocumentIds.set(21, "document-21");
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    tabStore.get(21)!.splitViewId = 1;
+    tabStore.set(22, { id: 22, groupId: -1, windowId: 1, splitViewId: 1, active: true });
+    const partner = clone(tabStore.get(22));
+    const group = vi.spyOn(chrome.tabs, "group");
+    const ungroup = vi.spyOn(chrome.tabs, "ungroup");
     await expect(ownership.open(TASK_B, reattach(21))).rejects.toMatchObject(unavailable);
-    const closed = tabStore.get(22)!;
-    tabStore.delete(22);
-    await ownership.reconcile();
-    tabStore.set(22, closed);
+    expect(tabStore.get(22)).toEqual(partner);
+    expect(group).not.toHaveBeenCalled();
+    expect(ungroup).not.toHaveBeenCalled();
+    expect(await ownership.inventory()).toEqual([]);
+  });
+
+  test("kept-tab reattach does not move or focus a tab moved to another window during claim", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21]);
+    topDocumentIds.set(21, "document-21");
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    const group = vi.spyOn(chrome.tabs, "group");
+    const ungroup = vi.spyOn(chrome.tabs, "ungroup");
+    const move = vi.spyOn(chrome.tabs, "move");
+    const update = vi.spyOn(chrome.tabs, "update");
+    const store = chrome.storage.local.set.bind(chrome.storage.local);
+    const set = vi.spyOn(chrome.storage.local, "set").mockImplementation(async (values) => {
+      const state = (values as Partial<Record<typeof STATE_KEY, ExtensionState>>)[STATE_KEY];
+      if (state?.tasks[TASK_B]?.tabIds.includes(21)) {
+        Object.assign(tabStore.get(21)!, { windowId: 2, groupId: -1, active: true });
+        activeWindowId = 2;
+      }
+      await store(values);
+    });
+    await expect(ownership.open(TASK_B, reattach(21))).rejects.toMatchObject(unavailable);
+    expect(set).toHaveBeenCalled();
+    expect(tabStore.get(21)).toMatchObject({ windowId: 2, groupId: -1, active: true });
+    expect(activeWindowId).toBe(2);
+    expect(focusedWindowUpdates).toEqual([]);
+    expect(group).not.toHaveBeenCalled();
+    expect(ungroup).not.toHaveBeenCalled();
+    expect(move).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(await ownership.taskIdForTab(21)).toBeNull();
+  });
+
+  test("kept-tab reattach cannot mint proof from automatic or global keep-policy retention", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21, 22]);
+    await seedTask(TASK_B, [23], 6);
+    await mutateState((state) => { state.tasks[TASK_A].createdTabIds = [22]; });
+    for (const tabId of [21, 22, 23]) topDocumentIds.set(tabId, `document-${tabId}`);
+    const ownership = ledger();
+    expect(await ownership.finishTask(TASK_A, "auto", [], REATTACH_SCOPE))
+      .toMatchObject({ retained_tab_ids: [21], closed_tab_ids: [22] });
+    await mutateState((state) => {
+      state.cleanupPolicy = "keep";
+      state.tasks[TASK_B].createdTabIds = [23];
+    });
+    expect(await ownership.finishTask(TASK_B, "auto", [], REATTACH_SCOPE))
+      .toMatchObject({ retained_tab_ids: [23], closed_tab_ids: [] });
+    for (const tabId of [21, 23]) {
+      expect(tabStore.get(tabId)?.groupId).toBe(-1);
+      await expect(ownership.open(TASK_C, reattach(tabId))).rejects.toMatchObject(unavailable);
+    }
+  });
+
+  test("kept-tab reattach named keep only authorizes that tab after ordinary cleanup", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21, 22, 23]);
+    await mutateState((state) => { state.tasks[TASK_A].createdTabIds = [23]; });
+    for (const tabId of [21, 22, 23]) topDocumentIds.set(tabId, `document-${tabId}`);
+    const ownership = ledger();
+    expect(await ownership.finishTask(TASK_A, "auto", [21], REATTACH_SCOPE))
+      .toMatchObject({ retained_tab_ids: [21, 22], closed_tab_ids: [23] });
+    expect(tabStore.get(21)?.groupId).toBe(5);
+    expect(tabStore.get(22)?.groupId).toBe(-1);
     await expect(ownership.open(TASK_B, reattach(22))).rejects.toMatchObject(unavailable);
+    expect(await ownership.open(TASK_B, reattach(21))).toMatchObject({ tab_id: 21, group_id: 5 });
+  });
+
+  test("kept-tab reattach partial implicit cleanup leaves parked siblings untouched and does not mint proof", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21, 22]);
+    topDocumentIds.set(21, "document-21");
+    topDocumentIds.set(22, "document-22");
+    tabStore.get(21)!.splitViewId = 1;
+    tabStore.get(22)!.splitViewId = 1;
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    await ownership.open(TASK_B, reattach(21));
+    const ungroup = vi.spyOn(chrome.tabs, "ungroup");
+    const sibling = clone(tabStore.get(22));
+    expect(await ownership.finishTask(TASK_B, "auto", [], REATTACH_SCOPE))
+      .toMatchObject({ retained_tab_ids: [21], closed_tab_ids: [] });
+    expect(ungroup).not.toHaveBeenCalled();
+    expect(tabStore.get(21)?.groupId).toBe(5);
+    expect(tabStore.get(22)).toEqual(sibling);
+    await expect(ownership.open(TASK_C, reattach(21))).rejects.toMatchObject(unavailable);
+    // The unproven retained tab blocks the cohort from being claimed.
+    await expect(ownership.open(TASK_C, reattach(22))).rejects.toMatchObject(unavailable);
+  });
+
+  test("kept-tab reattach partial close removes only owned tabs and leaves siblings claimable", async () => {
+    enableSessionStorage();
+    await seedTask(TASK_A, [21, 22]);
+    topDocumentIds.set(21, "document-21");
+    topDocumentIds.set(22, "document-22");
+    const ownership = ledger();
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    await ownership.open(TASK_B, reattach(21));
+    const sibling = clone(tabStore.get(22));
+    expect(await ownership.finishTask(TASK_B, "close"))
+      .toMatchObject({ retained_tab_ids: [], closed_tab_ids: [21] });
+    expect(removedTabIds).toEqual([21]);
+    expect(tabStore.get(22)).toEqual(sibling);
+    expect(await ownership.open(TASK_C, reattach(22))).toMatchObject({ tab_id: 22, group_id: 5 });
+  });
+
+  test("kept-tab reattach proof is revoked by group membership drift, pruning, and lifecycle reset", async () => {
+    enableSessionStorage();
+    const ownership = ledger();
+    await seedTask(TASK_A, [21, 22]);
+    await seedTask(TASK_B, [23], 6);
+    const otherTask = crypto.randomUUID();
+    await seedTask(otherTask, [24], 7);
+    for (const tabId of [21, 22, 23, 24]) topDocumentIds.set(tabId, `document-${tabId}`);
+    await ownership.finishTask(TASK_A, "keep", [], REATTACH_SCOPE);
+    await ownership.finishTask(TASK_B, "keep", [], REATTACH_SCOPE);
+    await ownership.finishTask(otherTask, "keep", [], REATTACH_SCOPE);
+    // An unrelated tab briefly joins the parked group.
+    tabStore.set(99, { id: 99, groupId: 5, windowId: 1 });
+    await expect(ownership.open(TASK_C, reattach(21))).rejects.toMatchObject(unavailable);
+    ownership.invalidateKeptGroup(5);
+    tabStore.get(99)!.groupId = -1;
+    await expect(ownership.open(TASK_C, reattach(21))).rejects.toMatchObject(unavailable);
+    await expect(ownership.open(TASK_C, reattach(22))).rejects.toMatchObject(unavailable);
+    const closed = tabStore.get(23)!;
+    tabStore.delete(23);
+    await ownership.reconcile();
+    tabStore.set(23, closed);
+    await expect(ownership.open(TASK_C, reattach(23))).rejects.toMatchObject(unavailable);
     await ownership.clearKeptTabs();
-    await expect(ledger().open(TASK_B, reattach(23))).rejects.toMatchObject(unavailable);
+    await expect(ledger().open(TASK_C, reattach(24))).rejects.toMatchObject(unavailable);
   });
 
   test("kept-tab reattach proof does not survive a normal adoption followed by a manual keep", async () => {
@@ -7139,6 +7315,7 @@ describe("extension entrypoint admission boundaries", () => {
 
     // Exercise trusted native envelopes all the way through dispatch, not just the ledger.
     enableSessionStorage();
+    topDocumentIds.set(102, "kept-sibling-document");
     topDocumentIds.set(103, "kept-native-document");
     topDocumentIds.set(105, "kept-until-pause-document");
     expect(await sendNativeKeep(crypto.randomUUID(), TASK_C, REATTACH_SCOPE)).toMatchObject({

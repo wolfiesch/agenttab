@@ -939,7 +939,8 @@ async function reconcileOwnership(): Promise<void> {
   await Promise.all(revokedTabIds.map((tabId) => browser.detach(tabId)));
 }
 
-chrome.tabs.onCreated.addListener((tab: { id?: number; openerTabId?: number }) => {
+chrome.tabs.onCreated.addListener((tab: { id?: number; openerTabId?: number; groupId?: number }) => {
+  if (typeof tab.groupId === "number" && tab.groupId >= 0) ownership.invalidateKeptGroup(tab.groupId);
   if (!Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return;
   runAfterStart(() => ownership.adoptOwnedChild(tab));
 });
@@ -980,10 +981,14 @@ chrome.webNavigation?.onCommitted?.addListener((details) => {
   }
 });
 chrome.tabs.onUpdated.addListener((updatedTabId, changeInfo) => {
-  if (changeInfo.status === "loading" || changeInfo.discarded === true || typeof changeInfo.url === "string") {
+  if (
+    changeInfo.status === "loading" || changeInfo.discarded === true ||
+    typeof changeInfo.url === "string" || typeof changeInfo.groupId === "number"
+  ) {
     ownership.invalidateKeptTab(updatedTabId);
-  } else if (typeof changeInfo.groupId === "number" && changeInfo.groupId >= 0) {
-    ownership.invalidateKeptTab(updatedTabId, changeInfo.groupId);
+  }
+  if (typeof changeInfo.groupId === "number" && changeInfo.groupId >= 0) {
+    ownership.invalidateKeptGroup(changeInfo.groupId);
   }
   if (
     changeInfo.status !== "loading" &&
@@ -1034,6 +1039,7 @@ chrome.tabs.onAttached.addListener(reconcileOwnedTab);
 chrome.tabs.onDetached.addListener(reconcileOwnedTab);
 chrome.tabGroups.onRemoved.addListener((group: { id?: number }) => {
   if (!Number.isInteger(group.id)) return;
+  ownership.invalidateKeptGroup(group.id as number);
   runAfterStart(async () => {
     if (!(await ownership.hasOwnedGroup(group.id as number))) return;
     await reconcileOwnership();

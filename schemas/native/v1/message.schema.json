@@ -125,7 +125,10 @@
           "required": ["kind", "extension_version", "inventory", "paused", "staged_commits"],
           "properties": {
             "protocol": {}, "version": {}, "kind": { "const": "hello" },
-            "extension_version": { "type": "string", "minLength": 1 },
+            "extension_version": {
+              "type": "string", "minLength": 1,
+              "description": "An exact +kept-tab-reattach-v1 suffix advertises reattach and scoped finish support over this native connection."
+            },
             "inventory": { "type": "array", "items": { "$ref": "#/$defs/tab" } },
             "paused": { "type": "boolean" },
             "staged_commits": { "type": "array", "items": { "$ref": "#/$defs/staged" } }

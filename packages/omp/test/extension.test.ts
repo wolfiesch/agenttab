@@ -491,7 +491,7 @@ test("default OMP and Pi sessions confirm task capability and keep reattach scop
         for (const value of decoder.push(chunk) as Array<Record<string, unknown>>) {
           if (value.kind === "connect") {
             conversationIds.push(value.conversation_id);
-            reattachCapabilities.push(value.reattach_capability);
+            expect(value).not.toHaveProperty("reattach_capability");
             socket.write(encodeFrame({
               protocol: "agenttab.rpc",
               version: 1,
@@ -506,6 +506,23 @@ test("default OMP and Pi sessions confirm task capability and keep reattach scop
               protocol: "agenttab.rpc",
               version: 1,
               kind: "resume_confirmed",
+              connection_id: value.connection_id,
+            }));
+          } else if (value.method === "agenttab.status") {
+            socket.write(encodeFrame({
+              protocol: "agenttab.rpc",
+              version: 1,
+              request_id: value.request_id,
+              ok: true,
+              outcome: "completed",
+              result: { reattach_binding: true },
+            }));
+          } else if (value.kind === "reattach_bind") {
+            reattachCapabilities.push(value.reattach_capability);
+            socket.write(encodeFrame({
+              protocol: "agenttab.rpc",
+              version: 1,
+              kind: "reattach_bound",
               connection_id: value.connection_id,
             }));
           } else {
@@ -599,7 +616,7 @@ test("default OMP and Pi sessions confirm task capability and keep reattach scop
   }
 });
 
-test("default OMP reconnect resumes the same task with the original capability store", async () => {
+test("default OMP reconnect resumes the same task against a legacy Core host", async () => {
   const root = mkdtempSync(join(tmpdir(), "agenttab-omp-reconnect-"));
   const endpoint = join(root, "agenttab.sock");
   const previousSocket = process.env.AGENTTAB_SOCKET;
@@ -618,6 +635,7 @@ test("default OMP reconnect resumes the same task with the original capability s
     socket.on("data", (chunk) => {
       for (const value of decoder.push(chunk) as Array<Record<string, unknown>>) {
         if (value.kind === "connect") {
+          expect(value).not.toHaveProperty("reattach_capability");
           capabilities.push(value.resume_capability);
           socket.write(encodeFrame(connectionNumber === 1
             ? {
@@ -646,7 +664,17 @@ test("default OMP reconnect resumes the same task with the original capability s
             kind: "resume_confirmed",
             connection_id: value.connection_id,
           }));
+        } else if (value.method === "agenttab.status") {
+          socket.write(encodeFrame({
+            protocol: "agenttab.rpc",
+            version: 1,
+            request_id: value.request_id,
+            ok: true,
+            outcome: "completed",
+            result: { state: "ready" },
+          }));
         } else {
+          expect(value.kind).toBeUndefined();
           socket.write(encodeFrame({
             protocol: "agenttab.rpc",
             version: 1,

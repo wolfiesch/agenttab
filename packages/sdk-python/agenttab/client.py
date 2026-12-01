@@ -787,6 +787,8 @@ class AgentTabClient:
         self._capability_store = capability_store
         candidate = connection.get("resume_capability")
         self.pending_resume_capability = candidate if connection.get("resumed") else None
+        self._reattach_bound = False
+        self._deferred_reattach: tuple[str, float] | None = None
         self.resume_capability = None
         self._lock = threading.Lock()
         self._closed = False
@@ -828,7 +830,6 @@ class AgentTabClient:
                 address,
                 conversation_id=conversation_id,
                 resume_capability=capability,
-                reattach_capability=reattach_capability,
                 connect_timeout=connect_timeout,
                 request_timeout=request_timeout,
             )
@@ -845,7 +846,6 @@ class AgentTabClient:
                         address,
                         conversation_id=conversation_id,
                         resume_capability=None,
-                        reattach_capability=reattach_capability,
                         connect_timeout=connect_timeout,
                         request_timeout=request_timeout,
                     )
@@ -893,6 +893,16 @@ class AgentTabClient:
             raise RuntimeError(
                 "AgentTab returned an initial resume capability before creating a task"
             )
+        if reattach_capability is not None:
+            if client.pending_resume_capability is not None:
+                # A caller using manual resume confirmation must finish rotation first.
+                client._deferred_reattach = (reattach_capability, connect_timeout)
+            else:
+                try:
+                    client._bind_reattach(reattach_capability, connect_timeout)
+                except Exception:
+                    client.close()
+                    raise
         return client
 
     @classmethod
@@ -904,7 +914,6 @@ class AgentTabClient:
         resume_capability: str | None,
         connect_timeout: float,
         request_timeout: float,
-        reattach_capability: str | None = None,
     ) -> tuple[BinaryIO | socket.socket, JsonObject]:
         connect_deadline = time.monotonic() + connect_timeout
         while True:
@@ -940,8 +949,6 @@ class AgentTabClient:
             request["conversation_id"] = conversation_id
         if resume_capability:
             request["resume_capability"] = resume_capability
-        if reattach_capability is not None:
-            request["reattach_capability"] = reattach_capability
         try:
             negotiation_deadline = (
                 time.monotonic() + connect_timeout
@@ -1134,6 +1141,48 @@ class AgentTabClient:
             raise RuntimeError("AgentTab rejected the resume capability confirmation")
         self.resume_capability = candidate
         self.pending_resume_capability = None
+        if self._deferred_reattach is not None:
+            capability, timeout = self._deferred_reattach
+            self._deferred_reattach = None
+            try:
+                self._bind_reattach(capability, timeout)
+            except Exception:
+                self.close()
+                raise
+
+    def _bind_reattach(self, capability: str, timeout: float) -> None:
+        response = self.request("agenttab.status", {}, timeout=timeout)
+        status = response.get("result")
+        if (
+            response.get("protocol") != RPC_PROTOCOL
+            or response.get("version") != RPC_VERSION
+            or response.get("ok") is not True
+            or response.get("outcome") != "completed"
+            or not isinstance(status, dict)
+            or status.get("reattach_binding") is not True
+        ):
+            return
+        connection_id = self.connection.get("connection_id")
+        if not isinstance(connection_id, str):
+            raise RuntimeError("AgentTab cannot bind reattach without a connection_id")
+        acknowledgement = self._exchange(
+            encode_frame({
+                "protocol": RPC_PROTOCOL,
+                "version": RPC_VERSION,
+                "kind": "reattach_bind",
+                "connection_id": connection_id,
+                "reattach_capability": capability,
+            }),
+            timeout,
+        )
+        if (
+            acknowledgement.get("protocol") != RPC_PROTOCOL
+            or acknowledgement.get("version") != RPC_VERSION
+            or acknowledgement.get("kind") != "reattach_bound"
+            or acknowledgement.get("connection_id") != connection_id
+        ):
+            raise RuntimeError("AgentTab rejected the reattach capability binding")
+        self._reattach_bound = True
 
     def request(
         self,
@@ -1149,12 +1198,24 @@ class AgentTabClient:
             raise RuntimeError(
                 "Persist pending_resume_capability durably, then call confirm_resume_capability before RPC"
             )
+        request_id = str(uuid.uuid4())
+        if method == "browser_open" and params.get("mode") == "reattach" and not self._reattach_bound:
+            return {
+                "protocol": RPC_PROTOCOL,
+                "version": RPC_VERSION,
+                "request_id": request_id,
+                "ok": False,
+                "outcome": "not_started",
+                "error": {
+                    "code": "reattach_unavailable",
+                    "message": "The kept tab is unavailable for reattachment",
+                },
+            }
         mutation_idempotency_key: str | None = None
         if requires_idempotency_key(method, params):
             mutation_idempotency_key = (
                 idempotency_key if idempotency_key is not None else str(uuid7())
             )
-        request_id = str(uuid.uuid4())
         request: JsonObject = {
             "protocol": RPC_PROTOCOL,
             "version": RPC_VERSION,
@@ -1271,6 +1332,7 @@ class AgentTabClient:
         if self._closed:
             return
         self._closed = True
+        self._deferred_reattach = None
         self._stream.close()
 
     def __enter__(self) -> AgentTabClient:

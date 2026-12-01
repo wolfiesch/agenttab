@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { NATIVE_PROTOCOL, parseCommand, parseInboundNativeMessage, PROTOCOL_VERSION, type NativeFinishTask } from "../src/protocol";
+import { NATIVE_PROTOCOL, nativeHello, parseCommand, parseInboundNativeMessage, PROTOCOL_VERSION, type NativeFinishTask } from "../src/protocol";
 
 const ID = "018f47b8-2f80-7c20-9c77-f8a38c9e621e";
 
@@ -54,6 +54,14 @@ describe("native protocol reliability contracts", () => {
 
 describe("native kept-tab reattach protocol", () => {
   const scope = "a".repeat(64);
+
+  test("advertises support without adding fields to the legacy hello envelope", () => {
+    expect(nativeHello("2.0.0", [], false, [])).toEqual({
+      protocol: NATIVE_PROTOCOL, version: PROTOCOL_VERSION, kind: "hello",
+      extension_version: "2.0.0+kept-tab-reattach-v1",
+      inventory: [], paused: false, staged_commits: [],
+    });
+  });
 
   test("requires the exact reattach shape and Chrome tab ID range", () => {
     const params = { mode: "reattach", tab_id: 2_147_483_647, reattach_scope: scope };

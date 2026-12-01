@@ -11,8 +11,7 @@
         "version": { "const": 1 },
         "kind": { "const": "connect" },
         "conversation_id": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "resume_capability": { "type": "string", "minLength": 32, "maxLength": 64 },
-        "reattach_capability": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" }
+        "resume_capability": { "type": "string", "minLength": 32, "maxLength": 64 }
       },
       "additionalProperties": false
     },
@@ -71,6 +70,30 @@
         "protocol": { "const": "agenttab.rpc" },
         "version": { "const": 1 },
         "kind": { "const": "resume_confirmed" },
+        "connection_id": { "type": "string", "format": "uuid" }
+      },
+      "additionalProperties": false
+    },
+    {
+      "description": "Private control frame sent after agenttab.status returns result.reattach_binding: true and any resume rotation is confirmed.",
+      "type": "object",
+      "required": ["protocol", "version", "kind", "connection_id", "reattach_capability"],
+      "properties": {
+        "protocol": { "const": "agenttab.rpc" },
+        "version": { "const": 1 },
+        "kind": { "const": "reattach_bind" },
+        "connection_id": { "type": "string", "format": "uuid" },
+        "reattach_capability": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["protocol", "version", "kind", "connection_id"],
+      "properties": {
+        "protocol": { "const": "agenttab.rpc" },
+        "version": { "const": 1 },
+        "kind": { "const": "reattach_bound" },
         "connection_id": { "type": "string", "format": "uuid" }
       },
       "additionalProperties": false

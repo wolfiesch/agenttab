@@ -1226,7 +1226,8 @@ export function nativeHello(
     protocol: NATIVE_PROTOCOL,
     version: PROTOCOL_VERSION,
     kind: "hello" as const,
-    extension_version: extensionVersion,
+    // Legacy native v1 validates only that this existing string is nonempty.
+    extension_version: `${extensionVersion}+kept-tab-reattach-v1`,
     inventory,
     paused,
     staged_commits: stagedCommits,

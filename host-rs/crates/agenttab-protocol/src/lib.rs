@@ -2077,12 +2077,6 @@ pub struct ConnectionInit {
     pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_capability: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_reattach_hex",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub reattach_capability: Option<String>,
 }
 
 impl std::fmt::Debug for ConnectionInit {
@@ -2097,7 +2091,7 @@ impl std::fmt::Debug for ConnectionInit {
     }
 }
 
-fn deserialize_reattach_hex<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+fn deserialize_reattach_hex<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -2108,13 +2102,20 @@ where
                     .bytes()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
         {
-            Ok(Some(value))
+            Ok(value)
         }
         // Do not report unexpected values: a malformed capability is still secret.
         _ => Err(serde::de::Error::custom(
             "reattach capability or scope must be exactly 64 lowercase hexadecimal characters",
         )),
     }
+}
+
+fn deserialize_optional_reattach_hex<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_reattach_hex(deserializer).map(Some)
 }
 
 impl ConnectionInit {
@@ -2145,6 +2146,61 @@ impl ConnectionInit {
         }
         Ok(message)
     }
+}
+
+/// A private control frame sent only after `agenttab.status` advertises
+/// `reattach_binding: true`. It never enters the RPC request/audit path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReattachBind {
+    pub protocol: String,
+    pub version: u16,
+    pub kind: ReattachBindKind,
+    pub connection_id: Uuid,
+    #[serde(deserialize_with = "deserialize_reattach_hex")]
+    reattach_capability: String,
+}
+
+impl std::fmt::Debug for ReattachBind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReattachBind")
+            .field("connection_id", &self.connection_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReattachBind {
+    pub fn parse(value: Value) -> Result<Self, ProtocolError> {
+        validate_serialized_request_limit(&value)?;
+        let message: Self = serde_json::from_value(value)?;
+        if message.protocol != RPC_PROTOCOL || message.version != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedProtocol {
+                protocol: message.protocol,
+                version: message.version,
+            });
+        }
+        Ok(message)
+    }
+
+    pub fn capability(&self) -> &str {
+        &self.reattach_capability
+    }
+
+    pub fn acknowledgement(&self) -> Value {
+        serde_json::json!({
+            "protocol": RPC_PROTOCOL,
+            "version": PROTOCOL_VERSION,
+            "kind": "reattach_bound",
+            "connection_id": self.connection_id,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReattachBindKind {
+    ReattachBind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2333,6 +2389,12 @@ impl NativeHello {
         }
         Ok(hello)
     }
+
+    pub fn supports_kept_tab_reattach(&self) -> bool {
+        // Chrome's manifest version is numeric. Old native v1 accepts any nonempty string
+        // here, so an explicit suffix advertises support without changing the strict hello.
+        self.extension_version.ends_with("+kept-tab-reattach-v1")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -2422,7 +2484,7 @@ pub struct NativeFinishTask {
     pub keep_tab_ids: Vec<u64>,
     #[serde(
         default,
-        deserialize_with = "deserialize_reattach_hex",
+        deserialize_with = "deserialize_optional_reattach_hex",
         skip_serializing_if = "Option::is_none"
     )]
     pub reattach_scope: Option<String>,
@@ -4196,24 +4258,36 @@ mod tests {
     }
 
     #[test]
-    fn reattach_capability_is_optional_strict_and_never_debugged() {
-        let mut input = json!({
+    fn reattach_capability_is_bound_separately_and_never_debugged() {
+        let legacy = json!({
             "protocol": RPC_PROTOCOL,
             "version": PROTOCOL_VERSION,
             "kind": "connect",
         });
-        let legacy = ConnectionInit::parse(input.clone()).unwrap();
-        assert!(legacy.reattach_capability.is_none());
-        assert_eq!(serde_json::to_value(legacy).unwrap(), input);
-
-        let capability = "0123456789abcdef".repeat(4);
-        input["reattach_capability"] = json!(capability);
-        let valid = ConnectionInit::parse(input.clone()).unwrap();
         assert_eq!(
-            valid.reattach_capability.as_deref(),
-            Some(capability.as_str())
+            serde_json::to_value(ConnectionInit::parse(legacy.clone()).unwrap()).unwrap(),
+            legacy
         );
+        let capability = "0123456789abcdef".repeat(4);
+        let mut extended_init = legacy;
+        extended_init["reattach_capability"] = json!(capability);
+        assert!(ConnectionInit::parse(extended_init).is_err());
+
+        let mut input = json!({
+            "protocol": RPC_PROTOCOL,
+            "version": PROTOCOL_VERSION,
+            "kind": "reattach_bind",
+            "connection_id": Uuid::new_v4(),
+        });
+        assert!(ReattachBind::parse(input.clone()).is_err());
+        input["reattach_capability"] = json!(capability);
+        let valid = ReattachBind::parse(input.clone()).unwrap();
+        assert_eq!(valid.capability(), capability);
         assert!(!format!("{valid:?}").contains(&capability));
+        let acknowledgement = valid.acknowledgement();
+        assert_eq!(acknowledgement["kind"], "reattach_bound");
+        assert_eq!(acknowledgement["connection_id"], input["connection_id"]);
+        assert!(acknowledgement.get("reattach_capability").is_none());
 
         for invalid in [
             json!("a".repeat(63)),
@@ -4226,9 +4300,7 @@ mod tests {
             Value::Null,
         ] {
             input["reattach_capability"] = invalid;
-            let error = ConnectionInit::parse(input.clone())
-                .unwrap_err()
-                .to_string();
+            let error = ReattachBind::parse(input.clone()).unwrap_err().to_string();
             assert!(
                 error.contains("64 lowercase hexadecimal characters"),
                 "{error}"

@@ -45,6 +45,73 @@ function listen(handler: (socket: Socket) => void): Promise<string> {
   });
 }
 
+for (const supportsReattach of [false, true]) {
+  test(`negotiates reattach with a ${supportsReattach ? "supporting" : "legacy strict"} host`, async () => {
+    const wire: Array<Record<string, unknown>> = [];
+    const capability = "a".repeat(64);
+    const connectionId = "018f22b2-4126-7c1a-8c31-3f45a783da43";
+    const endpoint = await listen((socket) => {
+      const decoder = new FrameDecoder();
+      socket.on("data", (chunk) => {
+        for (const frame of decoder.push(chunk) as Array<Record<string, unknown>>) {
+          wire.push(frame);
+          const header = { protocol: "agenttab.rpc", version: 1 };
+          if (frame.kind === "connect") {
+            if (Object.keys(frame).sort().join(",") !== "kind,protocol,version") {
+              socket.end();
+              return;
+            }
+            socket.write(encodeFrame({
+              ...header, kind: "connected", connection_id: connectionId, resumed: false, state: "ready",
+            }));
+          } else if (frame.kind === "reattach_bind" && supportsReattach) {
+            socket.write(encodeFrame({ ...header, kind: "reattach_bound", connection_id: connectionId }));
+          } else {
+            const params = frame.params as Record<string, unknown> | undefined;
+            const result = frame.method === "agenttab.status"
+              ? { state: "ready", ...(supportsReattach ? { reattach_binding: true } : {}) }
+              : frame.method === "agenttab.finish"
+                ? { finished: true, closed_tab_ids: [], retained_tab_ids: [1] }
+                : frame.method === "browser_open" && (supportsReattach || params?.mode === "create")
+                  ? { tab_id: 1 }
+                  : undefined;
+            if (!result) {
+              socket.end();
+              return;
+            }
+            socket.write(encodeFrame({
+              ...header, request_id: frame.request_id, ok: true, outcome: "completed", result,
+            }));
+          }
+        }
+      });
+    });
+    const client = await AgentTabClient.connect({ endpoint, reattachCapability: capability });
+    try {
+      await expect(client.call("browser_open", { mode: "create" })).resolves.toEqual({ tab_id: 1 });
+      const reattached = await client.request("browser_open", { mode: "reattach", tab_id: 1 });
+      if (supportsReattach) {
+        expect(reattached.result).toEqual({ tab_id: 1 });
+        expect(wire[2]).toEqual({
+          protocol: "agenttab.rpc", version: 1, kind: "reattach_bind",
+          connection_id: connectionId, reattach_capability: capability,
+        });
+      } else {
+        expect(reattached).toMatchObject({
+          ok: false, outcome: "not_started", error: { code: "reattach_unavailable" },
+        });
+        expect(JSON.stringify(wire)).not.toContain(capability);
+      }
+      await expect(client.finishTask({ disposition: "keep" })).resolves.toMatchObject({ retained_tab_ids: [1] });
+      expect(wire.map((frame) => frame.kind ?? frame.method)).toEqual(supportsReattach
+        ? ["connect", "agenttab.status", "reattach_bind", "browser_open", "browser_open", "agenttab.finish"]
+        : ["connect", "agenttab.status", "browser_open", "agenttab.finish"]);
+    } finally {
+      client.close();
+    }
+  });
+}
+
 describe("Core RPC framing", () => {
   test("decodes fragmented and coalesced frames", () => {
     const decoder = new FrameDecoder();

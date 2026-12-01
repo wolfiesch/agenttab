@@ -7,12 +7,13 @@ export interface KeptTabProof {
   scope: string;
   documentId: string;
   windowId: number;
+  groupId: number;
 }
 
 export interface KeptTabWatch {
   valid: boolean;
-  grouping?: boolean;
-  observedGroup?: number;
+  groupId?: number;
+  readonly tabIds: Set<number>;
 }
 
 /** Kept-tab authority lives in trusted Chrome session storage, never in local task state. */
@@ -23,10 +24,10 @@ export class KeptTabs {
   private readonly watches = new Map<number, KeptTabWatch>();
   generation = 0;
 
-  watch(tabId: number): KeptTabWatch | undefined {
+  watch(tabId: number, groupId?: number, tabIds: Iterable<number> = [tabId]): KeptTabWatch | undefined {
     // A timed-out ownership transition can still be running. Do not overlap claims for one tab.
     if (this.watches.has(tabId)) return undefined;
-    const watch = { valid: true };
+    const watch = { valid: true, groupId, tabIds: new Set(tabIds) };
     this.watches.set(tabId, watch);
     return watch;
   }
@@ -35,34 +36,85 @@ export class KeptTabs {
     this.watches.delete(tabId);
   }
 
-  invalidate(tabId: number, groupId?: number): Promise<void> {
-    const watch = this.watches.get(tabId);
-    if (watch?.grouping && groupId !== undefined) {
-      // The grant itself emits a group update. Verify it against Chrome's returned group ID.
-      if (watch.observedGroup !== undefined && watch.observedGroup !== groupId) watch.valid = false;
-      watch.observedGroup = groupId;
-      return Promise.resolve();
+  invalidate(tabId: number): Promise<void> {
+    for (const watch of this.watches.values()) {
+      if (watch.tabIds.has(tabId)) watch.valid = false;
     }
-    if (watch) watch.valid = false;
-    return this.forget(tabId);
-  }
-
-  find(tabId: number, scope: string): Promise<KeptTabProof | undefined> {
-    return this.run((records) => {
-      const proof = records.get(tabId);
-      return proof?.scope === scope ? proof : undefined;
+    return this.run(async (records) => {
+      const groupId = records.get(tabId)?.groupId;
+      if (groupId !== undefined) this.removeGroup(records, groupId);
+      await this.flush(records);
     });
   }
 
-  remember(tabId: number, proof: KeptTabProof, watch: KeptTabWatch): Promise<void> {
+  invalidateGroup(groupId: number): Promise<void> {
+    this.invalidateGroupWatches(groupId);
+    return this.run(async (records) => {
+      this.removeGroup(records, groupId);
+      await this.flush(records);
+    });
+  }
+
+  private removeGroup(records: Map<number, KeptTabProof>, groupId: number): void {
+    this.invalidateGroupWatches(groupId);
+    for (const [tabId, proof] of records) {
+      if (proof.groupId !== groupId) continue;
+      records.delete(tabId);
+      this.dirty = true;
+    }
+  }
+
+  private invalidateGroupWatches(groupId: number): void {
+    for (const watch of this.watches.values()) {
+      if (watch.groupId === groupId) watch.valid = false;
+    }
+  }
+
+  find(
+    tabId: number, scope: string, watch: KeptTabWatch,
+  ): Promise<Map<number, KeptTabProof> | undefined> {
+    return this.run((records) => {
+      const proof = records.get(tabId);
+      if (proof?.scope !== scope) return undefined;
+      watch.groupId = proof.groupId;
+      return this.groupProofs(records, proof, watch);
+    });
+  }
+
+  siblings(proof: KeptTabProof, watch: KeptTabWatch): Promise<Map<number, KeptTabProof>> {
+    return this.run((records) => this.groupProofs(records, proof, watch));
+  }
+
+  hasPendingSiblings(groupId: number, ownedTabIds: readonly number[]): Promise<boolean> {
+    return this.run((records) => {
+      for (const [tabId, proof] of records) {
+        if (proof.groupId === groupId && !ownedTabIds.includes(tabId)) return true;
+      }
+      return false;
+    });
+  }
+
+  private groupProofs(
+    records: Map<number, KeptTabProof>, proof: KeptTabProof, watch: KeptTabWatch,
+  ): Map<number, KeptTabProof> {
+    const members = new Map<number, KeptTabProof>();
+    for (const [id, member] of records) {
+      if (member.groupId !== proof.groupId || member.windowId !== proof.windowId || member.scope !== proof.scope) continue;
+      watch.tabIds.add(id);
+      members.set(id, member);
+    }
+    return members;
+  }
+
+  remember(proofs: Map<number, KeptTabProof>, watch: KeptTabWatch): Promise<void> {
     return this.run(async (records) => {
       if (!watch.valid || !chrome.storage.session) return;
-      records.set(tabId, proof);
+      for (const [id, proof] of proofs) records.set(id, proof);
       this.dirty = true;
       try {
         await this.flush(records);
       } catch (error) {
-        records.delete(tabId);
+        for (const id of proofs.keys()) records.delete(id);
         throw error;
       }
     });
@@ -83,11 +135,15 @@ export class KeptTabs {
 
   prune(valid: (tabId: number, proof: KeptTabProof) => boolean): Promise<void> {
     return this.run(async (records) => {
+      const invalidGroups = new Set<number>();
       for (const [tabId, proof] of records) {
-        if (!valid(tabId, proof)) {
-          records.delete(tabId);
-          this.dirty = true;
-        }
+        if (!valid(tabId, proof)) invalidGroups.add(proof.groupId);
+      }
+      for (const groupId of invalidGroups) this.invalidateGroupWatches(groupId);
+      for (const [tabId, proof] of records) {
+        if (!invalidGroups.has(proof.groupId)) continue;
+        records.delete(tabId);
+        this.dirty = true;
       }
       await this.flush(records);
     });
@@ -116,9 +172,14 @@ export class KeptTabs {
       if (
         !isIntegerInRange(tabId, 1, 2_147_483_647) || String(tabId) !== key || !isRecord(proof) ||
         !isReattachScope(proof.scope) || typeof proof.documentId !== "string" || proof.documentId.length === 0 ||
-        !isIntegerInRange(proof.windowId, 0, 2_147_483_647)
-      ) continue;
-      records.set(tabId, { scope: proof.scope, documentId: proof.documentId, windowId: proof.windowId });
+        !isIntegerInRange(proof.windowId, 0, 2_147_483_647) || !isIntegerInRange(proof.groupId, 0, 2_147_483_647)
+      ) {
+        this.dirty = true;
+        continue;
+      }
+      records.set(tabId, {
+        scope: proof.scope, documentId: proof.documentId, windowId: proof.windowId, groupId: proof.groupId,
+      });
     }
     return records;
   }

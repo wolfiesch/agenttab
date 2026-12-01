@@ -7,7 +7,7 @@ use agenttab_protocol::{
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -22,7 +22,7 @@ struct ConnectionTaskState {
 pub struct ConnectionContext {
     pub connection_id: Uuid,
     conversation_id: Option<String>,
-    reattach_scope: Option<String>,
+    reattach_scope: OnceLock<String>,
     task: Mutex<ConnectionTaskState>,
     cancelled: AtomicBool,
 }
@@ -42,9 +42,6 @@ impl ConnectionContext {
         journal: &Arc<Journal>,
         runtime_state: RuntimeState,
     ) -> Result<(Arc<Self>, ConnectionAck), JournalError> {
-        let reattach_scope = init
-            .reattach_capability
-            .map(|capability| format!("{:x}", Sha256::digest(capability.as_bytes())));
         let (resumed_lease, resume_rejection) = match init.resume_capability.as_deref() {
             Some(capability) => match journal.resume_task(capability)? {
                 Some(lease) => (Some(lease), None),
@@ -69,7 +66,7 @@ impl ConnectionContext {
         let context = Arc::new(Self {
             connection_id: ack.connection_id,
             conversation_id: init.conversation_id,
-            reattach_scope,
+            reattach_scope: OnceLock::new(),
             task: Mutex::new(ConnectionTaskState {
                 lease: resumed_lease,
                 capability_pending: false,
@@ -82,8 +79,13 @@ impl ConnectionContext {
         Ok((context, ack))
     }
 
+    pub(crate) fn bind_reattach_capability(&self, capability: &str) -> bool {
+        let scope = format!("{:x}", Sha256::digest(capability.as_bytes()));
+        self.reattach_scope.set(scope).is_ok()
+    }
+
     pub(crate) fn reattach_scope(&self) -> Option<&str> {
-        self.reattach_scope.as_deref()
+        self.reattach_scope.get().map(String::as_str)
     }
 
     pub fn ensure_task(&self, journal: &Journal) -> Result<Uuid, JournalError> {
@@ -208,7 +210,6 @@ mod tests {
             kind: ConnectKind::Connect,
             conversation_id: Some("conversation".into()),
             resume_capability: capability,
-            reattach_capability: None,
         }
     }
 
@@ -226,11 +227,12 @@ mod tests {
     fn reattach_scope_hashes_capability_without_acknowledging_it() {
         let temp = tempfile::tempdir().unwrap();
         let journal = Arc::new(Journal::open(&temp.path().join("state.sqlite3")).unwrap());
-        let mut message = init(None);
         let capability = "a".repeat(64);
-        message.reattach_capability = Some(capability.clone());
         let (connection, ack) =
-            ConnectionContext::negotiate(message, &journal, RuntimeState::Starting).unwrap();
+            ConnectionContext::negotiate(init(None), &journal, RuntimeState::Starting).unwrap();
+        assert!(connection.reattach_scope().is_none());
+        assert!(connection.bind_reattach_capability(&capability));
+        assert!(!connection.bind_reattach_capability(&"b".repeat(64)));
         let scope = "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb";
         assert_eq!(connection.reattach_scope(), Some(scope));
         assert!(!format!("{connection:?}").contains(scope));

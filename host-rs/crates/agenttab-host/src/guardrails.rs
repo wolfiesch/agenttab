@@ -421,7 +421,7 @@ impl Guardrails {
         })
     }
 
-    fn has_origin_constraints(&self) -> bool {
+    pub(crate) fn has_origin_constraints(&self) -> bool {
         !self.policy.denied_origins.is_empty() || !self.policy.allowed_origins.is_empty()
     }
 

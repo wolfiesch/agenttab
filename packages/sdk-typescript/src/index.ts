@@ -900,7 +900,6 @@ async function negotiateConnection(
   timeoutMs: number,
   conversationId: string | undefined,
   resumeCapability: string | undefined,
-  reattachCapability: string | undefined,
 ): Promise<NegotiatedConnection> {
   const deadline = Date.now() + timeoutMs;
   while (true) {
@@ -954,7 +953,6 @@ async function negotiateConnection(
             kind: "connect",
             ...(conversationId ? { conversation_id: conversationId } : {}),
             ...(resumeCapability ? { resume_capability: resumeCapability } : {}),
-            ...(reattachCapability !== undefined ? { reattach_capability: reattachCapability } : {}),
           }));
         };
         socket.once("error", onError);
@@ -986,54 +984,83 @@ async function negotiateConnection(
   }
 }
 
-async function confirmResumeCapability(
+function exchangeConnectionFrame(
   socket: Socket,
   decoder: FrameDecoder,
-  connection: ConnectionAck,
-  capability: string,
+  request: Record<string, unknown>,
   timeoutMs: number,
-): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      socket.destroy();
-      reject(new Error(`Timed out after ${timeoutMs} ms confirming the AgentTab resume capability`));
-    }, timeoutMs);
-    const closed = () => fail(new Error("AgentTab closed before accepting the resume confirmation"));
-    const fail = (error: Error) => {
+  operation: string,
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => fail(new Error(`Timed out after ${timeoutMs} ms ${operation}`)),
+      timeoutMs,
+    );
+    const cleanup = () => {
       clearTimeout(timer);
       socket.off("error", fail);
       socket.off("close", closed);
-      socket.removeAllListeners("data");
+      socket.off("data", onData);
+    };
+    const fail = (error: Error) => {
+      cleanup();
+      socket.destroy();
       reject(error);
     };
-    socket.once("error", fail);
-    socket.once("close", closed);
-    socket.on("data", (chunk) => {
+    const closed = () => fail(new Error(`AgentTab closed while ${operation}`));
+    const onData = (chunk: Buffer) => {
       try {
         for (const value of decoder.push(chunk)) {
-          if (!isResumeCapabilityConfirmed(value, connection.connection_id)) {
-            throw new Error("AgentTab rejected or malformed the resume capability confirmation");
-          }
-          clearTimeout(timer);
-          socket.off("error", fail);
-          socket.off("close", closed);
-          socket.removeAllListeners("data");
-          resolve();
+          cleanup();
+          resolve(value);
           return;
         }
       } catch (error) {
-        socket.destroy();
         fail(error instanceof Error ? error : new Error(String(error)));
       }
-    });
-    socket.write(encodeFrame({
-      protocol: RPC_PROTOCOL,
-      version: RPC_VERSION,
-      kind: "resume_confirm",
-      connection_id: connection.connection_id,
-      resume_capability: capability,
-    }));
+    };
+    socket.once("error", fail);
+    socket.once("close", closed);
+    socket.on("data", onData);
+    try {
+      socket.write(encodeFrame(request));
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    }
   });
+}
+
+async function bindReattachCapability(
+  { socket, decoder, connected }: NegotiatedConnection,
+  capability: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  const requestId = randomUUID();
+  const status = await exchangeConnectionFrame(socket, decoder, {
+    protocol: RPC_PROTOCOL,
+    version: RPC_VERSION,
+    request_id: requestId,
+    method: "agenttab.status",
+    params: {},
+  }, timeoutMs, "checking AgentTab reattach support");
+  if (!isRpcResponse(status) || status.request_id !== requestId) {
+    throw new Error("AgentTab returned an invalid status response during reattach negotiation");
+  }
+  if (!status.ok || status.outcome !== "completed" ||
+      !isRecord(status.result) || status.result.reattach_binding !== true) return false;
+
+  const ack = await exchangeConnectionFrame(socket, decoder, {
+    protocol: RPC_PROTOCOL,
+    version: RPC_VERSION,
+    kind: "reattach_bind",
+    connection_id: connected.connection_id,
+    reattach_capability: capability,
+  }, timeoutMs, "binding the AgentTab reattach capability");
+  if (!isRecord(ack) || ack.protocol !== RPC_PROTOCOL || ack.version !== RPC_VERSION ||
+      ack.kind !== "reattach_bound" || ack.connection_id !== connected.connection_id) {
+    throw new Error("AgentTab rejected the reattach capability binding");
+  }
+  return true;
 }
 
 export class AgentTabClient {
@@ -1050,7 +1077,8 @@ export class AgentTabClient {
     socket: Socket,
     connection: ConnectionAck,
     requestTimeoutMs: number,
-    capabilityStore?: ResumeCapabilityStore,
+    capabilityStore: ResumeCapabilityStore | undefined,
+    private readonly reattachBound: boolean,
   ) {
     this.#socket = socket;
     this.connection = connection;
@@ -1074,14 +1102,14 @@ export class AgentTabClient {
     let attemptedCapability: string | undefined;
     let negotiated: NegotiatedConnection | undefined;
     for (const capability of candidates.length === 0 ? [undefined] : candidates) {
-      const attempt = await negotiateConnection(endpoint, timeoutMs, options.conversationId, capability, options.reattachCapability);
+      const attempt = await negotiateConnection(endpoint, timeoutMs, options.conversationId, capability);
       if (capability && !attempt.connected.resumed) {
         attempt.socket.destroy();
         // A pending candidate is a rotation of the active capability's task, so either one
         // reporting the task closed means nothing remains to resume.
         if (attempt.connected.resume_rejection === "task_closed") {
           await store?.clear();
-          negotiated = await negotiateConnection(endpoint, timeoutMs, options.conversationId, undefined, options.reattachCapability);
+          negotiated = await negotiateConnection(endpoint, timeoutMs, options.conversationId, undefined);
           break;
         }
         if (capability !== activeCapability) continue;
@@ -1104,7 +1132,16 @@ export class AgentTabClient {
       }
       try {
         await store.prepareReplacement(attemptedCapability, replacement);
-        await confirmResumeCapability(socket, decoder, connected, replacement, timeoutMs);
+        const confirmation = await exchangeConnectionFrame(socket, decoder, {
+          protocol: RPC_PROTOCOL,
+          version: RPC_VERSION,
+          kind: "resume_confirm",
+          connection_id: connected.connection_id,
+          resume_capability: replacement,
+        }, timeoutMs, "confirming the AgentTab resume capability");
+        if (!isResumeCapabilityConfirmed(confirmation, connected.connection_id)) {
+          throw new Error("AgentTab rejected or malformed the resume capability confirmation");
+        }
         await store.activateReplacement(replacement);
       } catch (error) {
         socket.destroy();
@@ -1117,11 +1154,21 @@ export class AgentTabClient {
       socket.destroy();
       throw new Error("AgentTab returned an initial resume capability before creating a task");
     }
+    let reattachBound = false;
+    if (options.reattachCapability !== undefined) {
+      try {
+        reattachBound = await bindReattachCapability(negotiated, options.reattachCapability, timeoutMs);
+      } catch (error) {
+        socket.destroy();
+        throw error;
+      }
+    }
     const client = new AgentTabClient(
       socket,
       connected,
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       store,
+      reattachBound,
     );
     client.#startReader(decoder);
     return client;
@@ -1162,6 +1209,17 @@ export class AgentTabClient {
       );
     }
     const requestId = randomUUID();
+    if (method === "browser_open" && isRecord(params) && "mode" in params &&
+      params.mode === "reattach" && !this.reattachBound) {
+      return {
+        protocol: RPC_PROTOCOL,
+        version: RPC_VERSION,
+        request_id: requestId,
+        ok: false,
+        outcome: "not_started",
+        error: { code: "reattach_unavailable", message: "The kept tab is unavailable for reattachment" },
+      };
+    }
     // A caller-supplied per-request timeout remains authoritative. Otherwise,
     // long-running methods inherit their operation timeout plus transport grace.
     const timeoutMs = options.timeoutMs ?? resolveTransportTimeoutMs(

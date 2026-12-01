@@ -1113,7 +1113,7 @@ class ClientTests(unittest.TestCase):
                 try:
                     init = read_frame(rejected)
                     attempted.append(init.get("resume_capability"))
-                    reattach_proofs.append(init.get("reattach_capability"))
+                    self.assertNotIn("reattach_capability", init)
                     rejected.sendall(
                         encode_frame(dict(ack, resume_rejection="task_closed"), 1024 * 1024)
                     )
@@ -1123,8 +1123,23 @@ class ClientTests(unittest.TestCase):
                 accepted.append(fresh)
                 init = read_frame(fresh)
                 attempted.append(init.get("resume_capability"))
-                reattach_proofs.append(init.get("reattach_capability"))
+                self.assertNotIn("reattach_capability", init)
                 fresh.sendall(encode_frame(ack, 1024 * 1024))
+                status = read_frame(fresh)
+                self.assertEqual(status["method"], "agenttab.status")
+                fresh.sendall(encode_frame({
+                    "protocol": "agenttab.rpc", "version": 1,
+                    "request_id": status["request_id"], "ok": True, "outcome": "completed",
+                    "result": {"reattach_binding": True},
+                }))
+                binding = read_frame(fresh)
+                self.assertEqual(binding["kind"], "reattach_bind")
+                self.assertEqual(binding["connection_id"], ack["connection_id"])
+                reattach_proofs.append(binding["reattach_capability"])
+                fresh.sendall(encode_frame({
+                    "protocol": "agenttab.rpc", "version": 1,
+                    "kind": "reattach_bound", "connection_id": ack["connection_id"],
+                }))
 
             worker = threading.Thread(target=serve)
             worker.start()
@@ -1134,13 +1149,90 @@ class ClientTests(unittest.TestCase):
             worker.join(timeout=2)
             self.assertFalse(client.connection["resumed"])
             self.assertEqual(attempted, [confirmed_pending, None])
-            self.assertEqual(reattach_proofs, [reattach_proof, reattach_proof])
+            self.assertEqual(reattach_proofs, [reattach_proof])
             self.assertIsNone(store.load())
             self.assertIsNone(store.load_pending())
             client.close()
             for connection in accepted:
                 connection.close()
             server.close()
+
+    def test_legacy_host_accepts_fresh_and_resumed_clients_with_reattach_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            endpoint = str(Path(root) / "agenttab.sock")
+            store = create_resume_capability_store("python-sdk", scope="legacy", state_dir=root)
+            first, replacement = "a" * 32, "b" * 32
+            server.bind(endpoint)
+            server.listen(2)
+            seen: list[tuple[str, object]] = []
+            header = {"protocol": "agenttab.rpc", "version": 1}
+            connection_id = "018f22b2-4126-7c1a-8c31-3f45a783da51"
+            task_id = "018f22b2-4126-7c1a-8c31-3f45a783da52"
+
+            def serve() -> None:
+                for resumed in (False, True):
+                    stream, _ = server.accept()
+                    with stream:
+                        init = read_frame(stream)
+                        self.assertEqual(set(init), set(header) | {"kind"} | ({"resume_capability"} if resumed else set()))
+                        seen.append((init["kind"], init.get("resume_capability")))
+                        ack = dict(header, kind="connected", connection_id=connection_id, resumed=resumed, state="ready")
+                        if resumed:
+                            ack.update(task_id=task_id, resume_capability=replacement)
+                        stream.sendall(encode_frame(ack))
+
+                        def confirm(expected: str) -> None:
+                            frame = read_frame(stream)
+                            seen.append((frame["kind"], frame["resume_capability"]))
+                            self.assertEqual(frame["resume_capability"], expected)
+                            stream.sendall(encode_frame(dict(header, kind="resume_confirmed", connection_id=connection_id)))
+
+                        if resumed:
+                            confirm(replacement)
+                        status = read_frame(stream)
+                        seen.append((status["method"], status["params"]))
+                        stream.sendall(encode_frame(dict(
+                            header, request_id=status["request_id"], ok=True, outcome="completed", result={"state": "ready"},
+                        )))
+                        operation = read_frame(stream)
+                        seen.append((operation["method"], operation["params"]))
+                        reply = dict(header, request_id=operation["request_id"], ok=True, outcome="completed")
+                        if resumed:
+                            reply["result"] = {"finished": True, "closed_tab_ids": [], "retained_tab_ids": [7]}
+                        else:
+                            reply["result"] = {"tab_id": 7}
+                            reply["task"] = {"task_id": task_id, "resume_capability": first}
+                        stream.sendall(encode_frame(reply))
+                        if not resumed:
+                            confirm(first)
+
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            options = {"endpoint": endpoint, "capability_store": store, "reattach_capability": "d" * 64}
+            client = AgentTabClient.connect(**options)
+            try:
+                self.assertEqual(client.call("browser_open", {"mode": "create"}), {"tab_id": 7})
+                self.assertEqual(store.load(), first)
+            finally:
+                client.close()
+            client = AgentTabClient.connect(**options)
+            try:
+                self.assertTrue(client.connection["resumed"])
+                self.assertEqual(store.load(), replacement)
+                denied = client.request("browser_open", {"mode": "reattach", "tab_id": 7})
+                self.assertEqual(denied["outcome"], "not_started")
+                self.assertEqual(denied["error"]["code"], "reattach_unavailable")
+                self.assertEqual(client.finish_task(disposition="keep")["retained_tab_ids"], [7])
+                self.assertIsNone(store.load())
+            finally:
+                client.close()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(seen, [
+                ("connect", None), ("agenttab.status", {}), ("browser_open", {"mode": "create"}),
+                ("resume_confirm", first), ("connect", first), ("resume_confirm", replacement),
+                ("agenttab.status", {}), ("agenttab.finish", {"disposition": "keep", "keep_tab_ids": []}),
+            ])
 
     def test_stored_capability_rejection_other_than_task_closed_keeps_the_store(
         self,
