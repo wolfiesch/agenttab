@@ -103,7 +103,7 @@ On a compatible masked-recipient form, `fill_email` MUST enter the code directly
 
 `browser_profile` operates on the Chrome profile rather than a task tab. Its read operations MUST NOT carry an idempotency key and its write operations MUST. Bookmark removal MUST always stage for popup review regardless of YOLO mode, session restore MUST open owned background tabs instead of calling `chrome.sessions.restore`, and the host MUST refuse session restore while origin policy is constrained. Audit MUST NOT record its titles, URLs, or query text.
 
-`browser_finish` applies the task's cleanup policy, closes task-created tabs unless retained, preserves adopted tabs by default, ungroups retained tabs, and releases task ownership while clearing that task's open notices. Staged Commit review or another in-flight task operation MUST defer finalization rather than destroy resumability; an open attention notice MUST NOT defer it.
+`browser_finish` applies the task's cleanup policy, closes task-created tabs unless retained, preserves adopted tabs by default, and releases task ownership while clearing that task's open notices. Retained tabs are normally ungrouped. A capable client can explicitly keep tabs in their existing Chrome group for reattachment without preserving ownership. Staged Commit review or another in-flight task operation MUST defer finalization rather than destroy resumability; an open attention notice MUST NOT defer it.
 
 `browser_developer` is the eleventh tool and is absent unless Developer mode is enabled.
 
@@ -122,8 +122,11 @@ Ownership can be granted only by:
 1. a tab created by the host for the task
 2. a child tab with an owned `openerTabId`
 3. explicit `browser_open({ mode: "adopt_active" })`
+4. explicit `browser_open({ mode: "reattach", tab_id })` with the same private client-session capability and proof of explicit retention for the unchanged tab document, window, and task group
 
 Adoption MUST be visible. It groups the active tab and shows a brief non-blocking indicator. If grouping fails, creation or adoption rolls back with `outcome: "not_started"`. AgentTab MUST NOT retain invisible ownership with `groupId: null`.
+
+Reattachment MUST NOT group, move, focus, or navigate a Chrome tab. Membership in the original group alone MUST NOT confer ownership of a tab or its siblings. The host and adapters MUST negotiate support before sending reattachment data to a peer, preserving ordinary operation across mixed versions.
 
 Dedicated-window eligibility MUST be derived from the persisted task record, never from a caller-supplied ownership claim. `placement: "new_window"` MUST fail after the task owns a tab, MUST reject foreground creation, and MUST roll back the created tab if visible grouping fails. Standard mode MUST NOT expose generic focus, resize, move, state-change, or close-window operations. No routine operation focuses a tab; the popup's explicit Open tab action on an attention notice is the sole normal focus transition.
 

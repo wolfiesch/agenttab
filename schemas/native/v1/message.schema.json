@@ -125,7 +125,10 @@
           "required": ["kind", "extension_version", "inventory", "paused", "staged_commits"],
           "properties": {
             "protocol": {}, "version": {}, "kind": { "const": "hello" },
-            "extension_version": { "type": "string", "minLength": 1 },
+            "extension_version": {
+              "type": "string", "minLength": 1,
+              "description": "An exact +kept-tab-reattach-v1 suffix advertises reattach and scoped finish support over this native connection."
+            },
             "inventory": { "type": "array", "items": { "$ref": "#/$defs/tab" } },
             "paused": { "type": "boolean" },
             "staged_commits": { "type": "array", "items": { "$ref": "#/$defs/staged" } }
@@ -178,6 +181,28 @@
             "protocol": {}, "version": {}, "kind": { "const": "close_task" },
             "request_id": { "type": "string", "format": "uuid" },
             "task_id": { "type": "string", "format": "uuid" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "required": ["kind", "request_id", "task_id", "disposition", "keep_tab_ids"],
+          "properties": {
+            "protocol": {}, "version": {}, "kind": { "const": "finish_task" },
+            "request_id": { "type": "string", "format": "uuid" },
+            "task_id": { "type": "string", "format": "uuid" },
+            "disposition": { "enum": ["auto", "close", "keep"] },
+            "keep_tab_ids": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 1 },
+              "uniqueItems": true
+            },
+            "reattach_scope": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" }
           },
           "additionalProperties": false
         }

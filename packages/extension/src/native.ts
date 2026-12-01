@@ -311,7 +311,8 @@ export class NativeBridge {
     await chrome.alarms.clear(RECONNECT_ALARM);
     if (this.port !== port) return;
     if (parsed.state === "paused") {
-      await this.scheduler.pause();
+      const paused = this.scheduler.pause();
+      await Promise.all([paused, this.ownership.clearKeptTabs()]);
       if (this.port !== port) return;
       await mutateState((state) => {
         state.paused = true;
@@ -339,6 +340,7 @@ export class NativeBridge {
       this.pendingEventAcks.delete(eventId);
     }
     this.scheduler.disconnect();
+    void this.ownership.clearKeptTabs();
     void this.discardStages([]);
     this.scheduleReconnect();
   }

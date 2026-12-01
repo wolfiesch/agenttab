@@ -110,6 +110,7 @@ export interface NativeFinishTask {
   task_id: string;
   disposition: "auto" | "close" | "keep";
   keep_tab_ids: number[];
+  reattach_scope?: string;
 }
 
 export type NativeDispatchCommand = NativeCommand | NativeCloseTask | NativeFinishTask;
@@ -201,6 +202,17 @@ export interface NativeTab {
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const URL_PATTERN = /^(https?:\/\/|about:)[^\s]+$/;
+
+export function isReattachScope(value: unknown): value is string {
+  return typeof value === "string" && value.length === 64 && /^[0-9a-f]+$/.test(value);
+}
+
+export function reattachUnavailable(): Error {
+  return Object.assign(new Error("The kept tab is unavailable for reattachment"), {
+    code: "reattach_unavailable",
+    outcome: "not_started",
+  });
+}
 
 function commandError(message: string): never {
   throw Object.assign(new Error(message), { code: "invalid_request" });
@@ -913,7 +925,9 @@ function assertProfileParams(value: unknown): Record<string, unknown> {
 function validateParams(method: NativeMethod, value: unknown): Record<string, unknown> {
   switch (method) {
     case "browser_open": {
-      const params = assertExactObject(value, ["mode"], ["url", "background", "placement"], "browser_open parameters");
+      const params = assertExactObject(
+        value, ["mode"], ["url", "background", "placement", "tab_id", "reattach_scope"], "browser_open parameters",
+      );
       if (params.mode === "create") {
         assertExactObject(params, ["mode"], ["url", "background", "placement"], "browser_open create parameters");
         if (params.url !== undefined) assertUrl(params.url);
@@ -930,7 +944,17 @@ function validateParams(method: NativeMethod, value: unknown): Record<string, un
         assertExactObject(params, ["mode"], [], "browser_open adopt_active parameters");
         return params;
       }
-      commandError("browser_open.mode must be create or adopt_active");
+      if (params.mode === "reattach") {
+        assertExactObject(params, ["mode", "tab_id", "reattach_scope"], [], "browser_open reattach parameters");
+        if (
+          Object.keys(params).length !== 3 || !isIntegerInRange(params.tab_id, 1, 2_147_483_647) ||
+          !isReattachScope(params.reattach_scope)
+        ) {
+          commandError("browser_open reattach parameters are invalid");
+        }
+        return params;
+      }
+      commandError("browser_open.mode must be create, adopt_active, or reattach");
     }
     case "browser_snapshot":
       return assertSnapshotParams(value);
@@ -1034,7 +1058,9 @@ function parseFinishTask(value: unknown): NativeFinishTask {
     !hasOnlyKeys(
       value,
       ["protocol", "version", "kind", "request_id", "task_id", "disposition", "keep_tab_ids"],
-    )
+      ["reattach_scope"],
+    ) ||
+    Object.keys(value).length !== (Object.hasOwn(value, "reattach_scope") ? 8 : 7)
   ) {
     commandError("native finish_task contains missing or unknown fields");
   }
@@ -1045,6 +1071,7 @@ function parseFinishTask(value: unknown): NativeFinishTask {
     (value.disposition !== "auto" && value.disposition !== "close" && value.disposition !== "keep") ||
     !Array.isArray(value.keep_tab_ids) ||
     !value.keep_tab_ids.every((tabId) => Number.isInteger(tabId) && tabId > 0) ||
+    (Object.hasOwn(value, "reattach_scope") && !isReattachScope(value.reattach_scope)) ||
     new Set(value.keep_tab_ids).size !== value.keep_tab_ids.length
   ) {
     commandError("native finish_task protocol or parameters are invalid");
@@ -1057,6 +1084,7 @@ function parseFinishTask(value: unknown): NativeFinishTask {
     task_id: assertUuid(value.task_id, "task_id"),
     disposition: value.disposition,
     keep_tab_ids: value.keep_tab_ids,
+    ...(isReattachScope(value.reattach_scope) ? { reattach_scope: value.reattach_scope } : {}),
   };
 }
 
@@ -1198,7 +1226,8 @@ export function nativeHello(
     protocol: NATIVE_PROTOCOL,
     version: PROTOCOL_VERSION,
     kind: "hello" as const,
-    extension_version: extensionVersion,
+    // Legacy native v1 validates only that this existing string is nonempty.
+    extension_version: `${extensionVersion}+kept-tab-reattach-v1`,
     inventory,
     paused,
     staged_commits: stagedCommits,

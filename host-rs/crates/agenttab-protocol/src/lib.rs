@@ -428,6 +428,9 @@ pub enum BrowserOpenParams {
         placement: BrowserOpenPlacement,
     },
     AdoptActive,
+    Reattach {
+        tab_id: u64,
+    },
 }
 
 fn default_true() -> bool {
@@ -1226,6 +1229,11 @@ impl MethodParams {
                     )?;
                 }
             }
+            Self::Open(BrowserOpenParams::Reattach { tab_id }) => require(
+                method,
+                (1..=i32::MAX as u64).contains(tab_id),
+                "tab_id must be a positive Chrome tab ID (at most 2147483647)",
+            )?,
             Self::Snapshot(BrowserSnapshotParams::Accessibility {
                 frame_id,
                 root_ref,
@@ -2059,7 +2067,7 @@ impl RpcResponse {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionInit {
     pub protocol: String,
@@ -2069,6 +2077,45 @@ pub struct ConnectionInit {
     pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_capability: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionInit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConnectionInit")
+            .field("protocol", &self.protocol)
+            .field("version", &self.version)
+            .field("kind", &self.kind)
+            .field("conversation_id", &self.conversation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn deserialize_reattach_hex<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(value)
+            if value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Ok(value)
+        }
+        // Do not report unexpected values: a malformed capability is still secret.
+        _ => Err(serde::de::Error::custom(
+            "reattach capability or scope must be exactly 64 lowercase hexadecimal characters",
+        )),
+    }
+}
+
+fn deserialize_optional_reattach_hex<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_reattach_hex(deserializer).map(Some)
 }
 
 impl ConnectionInit {
@@ -2099,6 +2146,61 @@ impl ConnectionInit {
         }
         Ok(message)
     }
+}
+
+/// A private control frame sent only after `agenttab.status` advertises
+/// `reattach_binding: true`. It never enters the RPC request/audit path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReattachBind {
+    pub protocol: String,
+    pub version: u16,
+    pub kind: ReattachBindKind,
+    pub connection_id: Uuid,
+    #[serde(deserialize_with = "deserialize_reattach_hex")]
+    reattach_capability: String,
+}
+
+impl std::fmt::Debug for ReattachBind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReattachBind")
+            .field("connection_id", &self.connection_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReattachBind {
+    pub fn parse(value: Value) -> Result<Self, ProtocolError> {
+        validate_serialized_request_limit(&value)?;
+        let message: Self = serde_json::from_value(value)?;
+        if message.protocol != RPC_PROTOCOL || message.version != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedProtocol {
+                protocol: message.protocol,
+                version: message.version,
+            });
+        }
+        Ok(message)
+    }
+
+    pub fn capability(&self) -> &str {
+        &self.reattach_capability
+    }
+
+    pub fn acknowledgement(&self) -> Value {
+        serde_json::json!({
+            "protocol": RPC_PROTOCOL,
+            "version": PROTOCOL_VERSION,
+            "kind": "reattach_bound",
+            "connection_id": self.connection_id,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReattachBindKind {
+    ReattachBind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2287,6 +2389,12 @@ impl NativeHello {
         }
         Ok(hello)
     }
+
+    pub fn supports_kept_tab_reattach(&self) -> bool {
+        // Chrome's manifest version is numeric. Old native v1 accepts any nonempty string
+        // here, so an explicit suffix advertises support without changing the strict hello.
+        self.extension_version.ends_with("+kept-tab-reattach-v1")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -2374,6 +2482,12 @@ pub struct NativeFinishTask {
     pub disposition: FinishDisposition,
     #[serde(default)]
     pub keep_tab_ids: Vec<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_reattach_hex",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reattach_scope: Option<String>,
 }
 
 impl NativeFinishTask {
@@ -2716,8 +2830,9 @@ pub fn native_finish_task(
     task_id: Uuid,
     disposition: FinishDisposition,
     keep_tab_ids: &[u64],
+    reattach_scope: Option<&str>,
 ) -> Value {
-    serde_json::json!({
+    let mut message = serde_json::json!({
         "protocol": NATIVE_PROTOCOL,
         "version": PROTOCOL_VERSION,
         "kind": "finish_task",
@@ -2725,7 +2840,11 @@ pub fn native_finish_task(
         "task_id": task_id,
         "disposition": disposition,
         "keep_tab_ids": keep_tab_ids,
-    })
+    });
+    if let Some(scope) = reattach_scope {
+        message["reattach_scope"] = Value::String(scope.into());
+    }
+    message
 }
 
 pub fn native_event_ack(event: NativeEventName, event_id: &str) -> Value {
@@ -3014,6 +3133,40 @@ mod tests {
             )),
             Err(ProtocolError::InvalidParamConstraint { .. })
         ));
+    }
+
+    #[test]
+    fn reattach_open_accepts_only_mode_and_positive_chrome_tab_id() {
+        for tab_id in [1, i32::MAX as u64] {
+            let fields = json!({"mode": "reattach", "tab_id": tab_id});
+            let (_, params) =
+                RpcRequest::parse(request("browser_open", fields.clone(), true)).unwrap();
+            assert!(matches!(
+                params,
+                MethodParams::Open(BrowserOpenParams::Reattach { tab_id: id }) if id == tab_id
+            ));
+            assert_eq!(params.value(), fields);
+        }
+        for fields in [
+            json!({"mode": "reattach"}),
+            json!({"mode": "reattach", "tab_id": 0}),
+            json!({"mode": "reattach", "tab_id": -1}),
+            json!({"mode": "reattach", "tab_id": 1.5}),
+            json!({"mode": "reattach", "tab_id": "1"}),
+            json!({"mode": "reattach", "tab_id": 2147483648_u64}),
+            json!({"mode": "reattach", "tab_id": 1, "url": "https://example.com/"}),
+            json!({"mode": "reattach", "tab_id": 1, "background": true}),
+            json!({"mode": "reattach", "tab_id": 1, "placement": "task"}),
+            json!({"mode": "reattach", "tab_id": 1, "reattach_scope": "a".repeat(64)}),
+        ] {
+            assert!(RpcRequest::parse(request("browser_open", fields, true)).is_err());
+        }
+        assert!(RpcRequest::parse(request(
+            "agenttab.finish",
+            json!({"reattach_scope": "a".repeat(64)}),
+            false,
+        ))
+        .is_err());
     }
 
     #[test]
@@ -4105,6 +4258,60 @@ mod tests {
     }
 
     #[test]
+    fn reattach_capability_is_bound_separately_and_never_debugged() {
+        let legacy = json!({
+            "protocol": RPC_PROTOCOL,
+            "version": PROTOCOL_VERSION,
+            "kind": "connect",
+        });
+        assert_eq!(
+            serde_json::to_value(ConnectionInit::parse(legacy.clone()).unwrap()).unwrap(),
+            legacy
+        );
+        let capability = "0123456789abcdef".repeat(4);
+        let mut extended_init = legacy;
+        extended_init["reattach_capability"] = json!(capability);
+        assert!(ConnectionInit::parse(extended_init).is_err());
+
+        let mut input = json!({
+            "protocol": RPC_PROTOCOL,
+            "version": PROTOCOL_VERSION,
+            "kind": "reattach_bind",
+            "connection_id": Uuid::new_v4(),
+        });
+        assert!(ReattachBind::parse(input.clone()).is_err());
+        input["reattach_capability"] = json!(capability);
+        let valid = ReattachBind::parse(input.clone()).unwrap();
+        assert_eq!(valid.capability(), capability);
+        assert!(!format!("{valid:?}").contains(&capability));
+        let acknowledgement = valid.acknowledgement();
+        assert_eq!(acknowledgement["kind"], "reattach_bound");
+        assert_eq!(acknowledgement["connection_id"], input["connection_id"]);
+        assert!(acknowledgement.get("reattach_capability").is_none());
+
+        for invalid in [
+            json!("a".repeat(63)),
+            json!("a".repeat(65)),
+            json!("ABCDEF01".repeat(8)),
+            json!(format!("{}\n", "a".repeat(63))),
+            json!("☀".repeat(64)),
+            json!(734901345),
+            json!({"do-not-disclose": 734901345}),
+            Value::Null,
+        ] {
+            input["reattach_capability"] = invalid;
+            let error = ReattachBind::parse(input.clone()).unwrap_err().to_string();
+            assert!(
+                error.contains("64 lowercase hexadecimal characters"),
+                "{error}"
+            );
+            assert!(!error.contains("ABCDEF01"));
+            assert!(!error.contains("734901345"));
+            assert!(!error.contains("do-not-disclose"));
+        }
+    }
+
+    #[test]
     fn maximum_schema_bound_requests_fit_the_one_megabyte_client_frame() {
         let escaped = |count| "\0".repeat(count);
         let request_id = escaped(128);
@@ -4234,12 +4441,34 @@ mod tests {
     fn native_finish_task_is_strict_and_versioned() {
         let request_id = Uuid::new_v4();
         let task_id = Uuid::new_v4();
-        let message = native_finish_task(request_id, task_id, FinishDisposition::Auto, &[17]);
+        let message = native_finish_task(request_id, task_id, FinishDisposition::Auto, &[17], None);
         let parsed = NativeFinishTask::parse(message.clone()).unwrap();
         assert_eq!(parsed.request_id, request_id);
         assert_eq!(parsed.task_id, task_id);
         assert_eq!(parsed.disposition, FinishDisposition::Auto);
         assert_eq!(parsed.keep_tab_ids, vec![17]);
+        assert!(parsed.reattach_scope.is_none());
+        assert!(message.get("reattach_scope").is_none());
+
+        let scope = "a0".repeat(32);
+        let scoped = native_finish_task(
+            request_id,
+            task_id,
+            FinishDisposition::Auto,
+            &[17],
+            Some(&scope),
+        );
+        assert_eq!(scoped["reattach_scope"], scope);
+        assert_eq!(
+            NativeFinishTask::parse(scoped.clone())
+                .unwrap()
+                .reattach_scope
+                .as_deref(),
+            Some(scope.as_str())
+        );
+        let mut invalid = scoped;
+        invalid["reattach_scope"] = Value::Null;
+        assert!(NativeFinishTask::parse(invalid).is_err());
 
         let mut unknown = message;
         unknown["unexpected"] = json!(true);

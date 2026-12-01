@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   ACT_DIALOG_GUIDANCE,
   ACT_INTENT_GUIDANCE,
@@ -160,10 +160,11 @@ const DEFINITIONS: ReadonlyArray<{
     {
       name: "browser_open",
       label: "Browser Open",
-      description: `Create a task tab, create an unfocused task-owned window, or explicitly adopt the active tab. ${CHALLENGE_GUIDANCE.summary}`,
+      description: `Create a task tab or unfocused task window, explicitly adopt the active tab, or reattach a tab kept by this session using its tab_id without focusing or navigating it. ${CHALLENGE_GUIDANCE.summary}`,
       approval: "write",
       schema: (z) => z.object({
-        mode: z.enum(["create", "adopt_active"]),
+        mode: z.enum(["create", "adopt_active", "reattach"]),
+        tab_id: z.number().int().min(1).max(2_147_483_647).optional(),
         url: z.string().regex(/^(https?:\/\/|about:)[^\s]+$/).optional(),
         placement: z.enum(["task", "new_window"]).optional(),
         background: z.boolean().optional(),
@@ -524,6 +525,7 @@ export function makeExtension(clientFactory?: ClientFactory) {
     if (isOmp) pi.setLabel?.("AgentTab");
     let defaultConnection: {
       conversationId?: string;
+      reattachCapability: string;
       capabilityStore: ReturnType<typeof createResumeCapabilityStore>;
     } | undefined;
     const connectClient = clientFactory ?? ((context?: ToolExecutionContext) => {
@@ -531,6 +533,7 @@ export function makeExtension(clientFactory?: ClientFactory) {
         const conversationId = process.env.AGENTTAB_CONVERSATION_ID ?? contextConversationId(context);
         defaultConnection = {
           ...(conversationId ? { conversationId } : {}),
+          reattachCapability: randomBytes(32).toString("hex"),
           capabilityStore: createResumeCapabilityStore(isOmp ? "omp" : "pi", {
             scope: conversationId ?? `session-${randomUUID()}`,
           }),
@@ -538,6 +541,7 @@ export function makeExtension(clientFactory?: ClientFactory) {
       }
       return AgentTabClient.connect({
         conversationId: defaultConnection.conversationId,
+        reattachCapability: defaultConnection.reattachCapability,
         capabilityStore: defaultConnection.capabilityStore,
       });
     });
@@ -669,14 +673,16 @@ export function makeExtension(clientFactory?: ClientFactory) {
     };
     for (const definition of DEFINITIONS) register(definition);
     if (process.env.AGENTTAB_DEVELOPER === "1") register(DEVELOPER);
-    pi.on?.("session_before_switch", async () => {
-      await finishCurrentTask("auto", [], true);
-      defaultConnection = undefined;
-    });
-    pi.on?.("session_shutdown", async () => {
-      await finishCurrentTask("auto", [], true);
-      defaultConnection = undefined;
-    });
+    const endBrowserSession = async () => {
+      try {
+        await finishCurrentTask("auto", [], true);
+      } finally {
+        defaultConnection = undefined;
+        taskId = undefined;
+      }
+    };
+    pi.on?.("session_before_switch", endBrowserSession);
+    pi.on?.("session_shutdown", endBrowserSession);
   };
 }
 

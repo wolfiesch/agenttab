@@ -1,7 +1,7 @@
 use crate::runtime::{request_lock_scope, RequestLockScope, Runtime};
 use agenttab_protocol::{
-    ConnectionInit, Outcome, ResumeCapabilityConfirm, RpcError, RpcMethod, RpcResponse,
-    CLIENT_TO_HOST_MAX_BYTES, HOST_TO_CLIENT_MAX_BYTES,
+    ConnectionInit, Outcome, ReattachBind, ResumeCapabilityConfirm, RpcError, RpcMethod,
+    RpcResponse, CLIENT_TO_HOST_MAX_BYTES, HOST_TO_CLIENT_MAX_BYTES,
 };
 #[cfg(all(test, unix))]
 use agenttab_protocol::{PROTOCOL_VERSION, RPC_PROTOCOL};
@@ -651,6 +651,28 @@ where
             }
             bootstrap_complete = true;
             bootstrap_notify.notify_one();
+            continue;
+        }
+        // Peer authentication and any pending resume rotation precede binding. Keep
+        // the bearer secret out of normal request queuing, logging and auditing.
+        if request.get("kind").and_then(Value::as_str) == Some("reattach_bind") {
+            let Ok(binding) = ReattachBind::parse(request) else {
+                break;
+            };
+            if binding.connection_id != connection.connection_id
+                || connection.is_cancelled()
+                || connection.resume_confirmation_required()
+                || !connection.bind_reattach_capability(binding.capability())
+            {
+                break;
+            }
+            if response_sender
+                .send(PendingResponse::untracked(binding.acknowledgement()))
+                .await
+                .is_err()
+            {
+                break;
+            }
             continue;
         }
         let Ok(permit) = request_permits.clone().try_acquire_owned() else {
@@ -1397,6 +1419,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(response["outcome"], serde_json::json!(Outcome::Completed));
+        assert_eq!(response["result"]["reattach_binding"], true);
+        write_frame_async(
+            &mut client,
+            &serde_json::json!({
+                "protocol": RPC_PROTOCOL,
+                "version": PROTOCOL_VERSION,
+                "kind": "reattach_bind",
+                "connection_id": ack["connection_id"],
+                "reattach_capability": "a".repeat(64),
+            }),
+            CLIENT_TO_HOST_MAX_BYTES,
+        )
+        .await
+        .unwrap();
+        let bound = read_frame_async(&mut client, HOST_TO_CLIENT_MAX_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound["kind"], "reattach_bound");
+        assert_eq!(bound["connection_id"], ack["connection_id"]);
+        assert!(bound.get("reattach_capability").is_none());
         server.abort();
     }
 

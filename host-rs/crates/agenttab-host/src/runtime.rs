@@ -3,7 +3,7 @@ use crate::credentials::{
     BrokerError, CredentialBroker, NeedsUserReason, PrepareResult, SelectResult,
 };
 use crate::email_codes::{EmailCodeBroker, EmailCodePolicy, EmailCodeRequest};
-use crate::guardrails::{GuardrailLoadError, Guardrails, STALE_UPLOAD_AGE};
+use crate::guardrails::{reattach_unavailable, GuardrailLoadError, Guardrails, STALE_UPLOAD_AGE};
 use crate::journal::{
     BeginDecision, InventoryReconciliation, Journal, JournalError, StagedCommitApproval,
     StagedCommitConsumption, StagedReplayResolution,
@@ -15,11 +15,11 @@ use crate::secret_capture;
 use crate::task::ConnectionContext;
 use agenttab_protocol::{
     AgenttabFinishParams, BrowserAction, BrowserCommitParams, BrowserCredentialsParams,
-    BrowserHandoffParams, BrowserProfileParams, BrowserSnapshotParams, BrowserWaitParams,
-    ConnectionAck, ConnectionInit, MethodParams, NativeEventPayload, NativePopupCommitEvent,
-    NativeResponse, NativeStagedCommit, NativeTab, Outcome, ResumeCapabilityConfirm,
-    ResumeCapabilityConfirmed, RpcError, RpcMethod, RpcRequest, RpcResponse, TaskBinding,
-    WaitCondition, HOST_TO_CLIENT_MAX_BYTES, PROTOCOL_VERSION,
+    BrowserHandoffParams, BrowserOpenParams, BrowserProfileParams, BrowserSnapshotParams,
+    BrowserWaitParams, ConnectionAck, ConnectionInit, MethodParams, NativeEventPayload,
+    NativePopupCommitEvent, NativeResponse, NativeStagedCommit, NativeTab, Outcome,
+    ResumeCapabilityConfirm, ResumeCapabilityConfirmed, RpcError, RpcMethod, RpcRequest,
+    RpcResponse, TaskBinding, WaitCondition, HOST_TO_CLIENT_MAX_BYTES, PROTOCOL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
@@ -256,7 +256,7 @@ impl Runtime {
             "review_handle": event.review_handle,
             "tab_id": event.tab_id,
         });
-        let input_hash = request_hash(RpcMethod::BrowserCommit, &params);
+        let input_hash = request_hash(RpcMethod::BrowserCommit, &params, None);
         let replayed = match self.journal.lookup_mutation(
             event.task_id,
             key,
@@ -381,7 +381,7 @@ impl Runtime {
             "review_handle": event.review_handle,
             "tab_id": event.tab_id,
         });
-        let input_hash = request_hash(RpcMethod::BrowserCommit, &params);
+        let input_hash = request_hash(RpcMethod::BrowserCommit, &params, None);
         match self.journal.lookup_mutation(
             event.task_id,
             key,
@@ -524,6 +524,10 @@ impl Runtime {
                     task_id,
                     disposition,
                     &keep_tab_ids,
+                    connection.reattach_scope().filter(|_| {
+                        self.native.supports_kept_tab_reattach()
+                            && !self.guardrails.has_origin_constraints()
+                    }),
                     CLOSE_TASK_TIMEOUT,
                 ) {
                     Err(error) => native_cleanup_failure(&request.request_id, error),
@@ -632,7 +636,46 @@ impl Runtime {
                 false,
             );
         }
-        let input_hash = request_hash(request.method, &params_value);
+        // Reattach authorization must precede replay: a resumed task may use a different
+        // capability, and a cached response must not bypass a managed origin restriction.
+        let reattach_scope = if matches!(
+            &params,
+            MethodParams::Open(BrowserOpenParams::Reattach { .. })
+        ) {
+            let scope = connection
+                .reattach_scope()
+                .filter(|_| self.native.supports_kept_tab_reattach())
+                .ok_or_else(reattach_unavailable)
+                .and_then(|scope| {
+                    self.guardrails
+                        .authorize(request.method, &params)
+                        .map(|()| scope)
+                });
+            match scope {
+                Ok(scope) => Some(scope),
+                Err(error) => {
+                    let response = RpcResponse::failure(
+                        request.request_id.clone(),
+                        Outcome::NotStarted,
+                        error,
+                    );
+                    return self.audited_value(
+                        connection,
+                        connection.task_id().ok().flatten(),
+                        &request,
+                        &params_value,
+                        response,
+                        started_at_ms,
+                        started,
+                        false,
+                        false,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let input_hash = request_hash(request.method, &params_value, reattach_scope);
         let key = request.idempotency_key;
         if let (Some(task_id), Some(key)) = (connection.task_id().ok().flatten(), key) {
             match self
@@ -775,7 +818,7 @@ impl Runtime {
                     let response = RpcResponse::failure(
                         request.request_id.clone(),
                         Outcome::NotStarted,
-                        journal_rpc_error(error),
+                        mutation_request_error(error, reattach_scope),
                     );
                     return self.audited_value(
                         connection,
@@ -792,11 +835,13 @@ impl Runtime {
             }
         }
 
-        let early_error = self
-            .lifecycle
-            .gate(request.method)
-            .err()
-            .or_else(|| self.guardrails.authorize(request.method, &params).err());
+        let early_error = self.lifecycle.gate(request.method).err().or_else(|| {
+            if reattach_scope.is_some() {
+                None // Reattach was authorized before replay.
+            } else {
+                self.guardrails.authorize(request.method, &params).err()
+            }
+        });
         if let Some(error) = early_error {
             let response =
                 RpcResponse::failure(request.request_id.clone(), Outcome::NotStarted, error);
@@ -933,7 +978,7 @@ impl Runtime {
                     let response = RpcResponse::failure(
                         request.request_id.clone(),
                         Outcome::NotStarted,
-                        journal_rpc_error(error),
+                        mutation_request_error(error, reattach_scope),
                     );
                     return self.audited_value(
                         connection,
@@ -950,6 +995,10 @@ impl Runtime {
             }
         }
 
+        let mut native_params = params_value.clone();
+        if let Some(scope) = reattach_scope {
+            native_params["reattach_scope"] = Value::String(scope.into());
+        }
         let mut response = self.dispatch(
             connection.connection_id,
             task_id,
@@ -957,7 +1006,7 @@ impl Runtime {
             key,
             request.method,
             &params,
-            params_value.clone(),
+            native_params,
         );
         response = enforce_response_limit(response);
 
@@ -1031,6 +1080,9 @@ impl Runtime {
                 "state": self.lifecycle.state(),
                 "protocol_version": PROTOCOL_VERSION,
                 "task_id": task_id,
+                // This advertises Core's private binding frame, not the availability of
+                // any tab. Native negotiation and origin policy still gate admission.
+                "reattach_binding": true,
             }),
         )
     }
@@ -2209,12 +2261,15 @@ fn dispatch_timeout(params: &MethodParams) -> Duration {
     }
 }
 
-fn request_hash(method: RpcMethod, params: &Value) -> String {
+fn request_hash(method: RpcMethod, params: &Value, reattach_scope: Option<&str>) -> String {
     let value = json!({"method": method, "params": canonicalize(params)});
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&value).expect("request hash serializes"))
-    )
+    let mut hash = Sha256::new();
+    if let Some(scope) = reattach_scope {
+        // The scope is fixed-width and the persisted digest is never itself a scope.
+        hash.update(scope.as_bytes());
+    }
+    hash.update(serde_json::to_vec(&value).expect("request hash serializes"));
+    format!("{:x}", hash.finalize())
 }
 
 fn staged_token_from_cached_response(response: &Value) -> Option<&str> {
@@ -2539,6 +2594,13 @@ fn request_lock_key(task_id: Uuid, method: RpcMethod, params: &Value) -> String 
     }
 }
 
+fn mutation_request_error(error: JournalError, reattach_scope: Option<&str>) -> RpcError {
+    if reattach_scope.is_some() && matches!(error, JournalError::IdempotencyConflict) {
+        return reattach_unavailable();
+    }
+    journal_rpc_error(error)
+}
+
 fn journal_rpc_error(error: JournalError) -> RpcError {
     let (code, recovery) = match error {
         JournalError::ExpiredKey => (
@@ -2645,6 +2707,7 @@ mod tests {
         executed_commits: AtomicUsize,
         origin_policies: Mutex<Vec<Option<NativeOriginPolicy>>>,
         last_params: Mutex<Option<Value>>,
+        last_finish_scope: Mutex<Option<String>>,
         last_act_params: Mutex<Option<Value>>,
         closed_tasks: Mutex<Vec<Uuid>>,
         cleanup_timeouts: AtomicUsize,
@@ -2662,6 +2725,7 @@ mod tests {
                 executed_commits: AtomicUsize::new(0),
                 origin_policies: Mutex::new(Vec::new()),
                 last_params: Mutex::new(None),
+                last_finish_scope: Mutex::new(None),
                 last_act_params: Mutex::new(None),
                 closed_tasks: Mutex::new(Vec::new()),
                 cleanup_timeouts: AtomicUsize::new(0),
@@ -2679,6 +2743,7 @@ mod tests {
                 executed_commits: AtomicUsize::new(0),
                 origin_policies: Mutex::new(Vec::new()),
                 last_params: Mutex::new(None),
+                last_finish_scope: Mutex::new(None),
                 closed_tasks: Mutex::new(Vec::new()),
                 cleanup_timeouts: AtomicUsize::new(0),
                 last_act_params: Mutex::new(None),
@@ -2696,6 +2761,7 @@ mod tests {
                 executed_commits: AtomicUsize::new(0),
                 origin_policies: Mutex::new(Vec::new()),
                 last_params: Mutex::new(None),
+                last_finish_scope: Mutex::new(None),
                 last_act_params: Mutex::new(None),
                 closed_tasks: Mutex::new(Vec::new()),
                 cleanup_timeouts: AtomicUsize::new(0),
@@ -2713,6 +2779,7 @@ mod tests {
                 executed_commits: AtomicUsize::new(0),
                 origin_policies: Mutex::new(Vec::new()),
                 last_params: Mutex::new(None),
+                last_finish_scope: Mutex::new(None),
                 last_act_params: Mutex::new(None),
                 closed_tasks: Mutex::new(Vec::new()),
                 cleanup_timeouts: AtomicUsize::new(0),
@@ -2729,6 +2796,10 @@ mod tests {
         }
     }
     impl NativeTransport for FakeNative {
+        fn supports_kept_tab_reattach(&self) -> bool {
+            true
+        }
+
         fn dispatch(
             &self,
             _connection_id: Uuid,
@@ -2836,11 +2907,13 @@ mod tests {
             task_id: Uuid,
             _disposition: FinishDisposition,
             keep_tab_ids: &[u64],
+            reattach_scope: Option<&str>,
             _timeout: Duration,
         ) -> Result<NativeTaskFinish, NativeError> {
             if self.cleanup_times_out() {
                 return Err(NativeError::Timeout);
             }
+            *self.last_finish_scope.lock() = reattach_scope.map(str::to_owned);
             self.closed_tasks.lock().push(task_id);
             Ok(NativeTaskFinish {
                 task_id,
@@ -2994,6 +3067,169 @@ mod tests {
             .unwrap();
         (temp, runtime, connection, upload_root)
     }
+
+    fn reattach_connection(
+        runtime: &Runtime,
+        capability: &str,
+        resume_capability: Option<&str>,
+    ) -> (Arc<ConnectionContext>, ConnectionAck) {
+        let (connection, ack) = runtime
+            .connect(ConnectionInit {
+                protocol: RPC_PROTOCOL.into(),
+                version: PROTOCOL_VERSION,
+                kind: ConnectKind::Connect,
+                conversation_id: None,
+                resume_capability: resume_capability.map(str::to_owned),
+            })
+            .unwrap();
+        assert!(connection.bind_reattach_capability(capability));
+        (connection, ack)
+    }
+
+    fn reattach_request() -> Value {
+        json!({
+            "protocol": RPC_PROTOCOL,
+            "version": PROTOCOL_VERSION,
+            "request_id": "reattach",
+            "idempotency_key": Uuid::now_v7(),
+            "method": "browser_open",
+            "params": {"mode": "reattach", "tab_id": 41},
+        })
+    }
+
+    #[test]
+    fn reattach_unavailable_with_no_capability_or_under_origin_policy() {
+        let native = FakeNative::normal();
+        let (_temp, runtime, legacy) = connected_runtime(native.clone());
+        let rejected = runtime.handle(&legacy, reattach_request());
+        assert_eq!(rejected["outcome"], "not_started");
+        assert_eq!(rejected["error"]["code"], "reattach_unavailable");
+        assert!(legacy.task_id().unwrap().is_none());
+
+        let (_policy_temp, managed, _) = connected_runtime_with_policy(
+            native.clone(),
+            r#"{"allowed_origins":["https://allowed.test"]}"#,
+        );
+        let (capable, _) = reattach_connection(&managed, &"a".repeat(64), None);
+        let denied = managed.handle(&capable, reattach_request());
+        assert_eq!(denied["outcome"], "not_started");
+        assert_eq!(denied["error"], rejected["error"]);
+        assert!(capable.task_id().unwrap().is_none());
+        assert_eq!(native.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reattach_unavailable_on_unadvertised_native_transport() {
+        let native = Arc::new(ScriptedNative {
+            calls: AtomicUsize::new(0),
+            last_params: Mutex::new(None),
+            outcome: Outcome::Completed,
+            result: Some(json!({"tab_id": 41})),
+            error: None,
+        });
+        let (_temp, runtime, _) = connected_runtime(native.clone());
+        let (connection, _) = reattach_connection(&runtime, &"a".repeat(64), None);
+        let denied = runtime.handle(&connection, reattach_request());
+        assert_eq!(denied["outcome"], "not_started");
+        assert_eq!(denied["error"]["code"], "reattach_unavailable");
+        assert!(connection.task_id().unwrap().is_none());
+        assert_eq!(native.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reattach_scope_only_reaches_native_open_and_finish() {
+        let native = FakeNative::normal();
+        let (temp, runtime, _) = connected_runtime(native.clone());
+        let capability = "a".repeat(64);
+        let (connection, _) = reattach_connection(&runtime, &capability, None);
+        let scope = connection.reattach_scope().unwrap();
+        let opened = runtime.handle(&connection, reattach_request());
+        assert_eq!(opened["outcome"], "completed");
+        assert_eq!(
+            native.last_params.lock().as_ref().unwrap(),
+            &json!({"mode": "reattach", "tab_id": 41, "reattach_scope": scope})
+        );
+        confirm_new_capability(
+            &runtime,
+            &connection,
+            opened["task"]["resume_capability"].as_str().unwrap().into(),
+        );
+
+        let created = runtime.handle(
+            &connection,
+            json!({
+                "protocol": RPC_PROTOCOL,
+                "version": PROTOCOL_VERSION,
+                "request_id": "create",
+                "idempotency_key": Uuid::now_v7(),
+                "method": "browser_open",
+                "params": {"mode": "create"},
+            }),
+        );
+        assert_eq!(created["outcome"], "completed");
+        assert!(native
+            .last_params
+            .lock()
+            .as_ref()
+            .unwrap()
+            .get("reattach_scope")
+            .is_none());
+
+        let finished = runtime.handle(
+            &connection,
+            json!({
+                "protocol": RPC_PROTOCOL,
+                "version": PROTOCOL_VERSION,
+                "request_id": "finish",
+                "method": "agenttab.finish",
+                "params": {"disposition": "auto", "keep_tab_ids": [41]},
+            }),
+        );
+        assert_eq!(finished["outcome"], "completed");
+        assert_eq!(native.last_finish_scope.lock().as_deref(), Some(scope));
+        let audit = std::fs::read_to_string(temp.path().join("agenttab/audit.jsonl")).unwrap();
+        for output in [
+            opened.to_string(),
+            created.to_string(),
+            finished.to_string(),
+            audit,
+        ] {
+            assert!(!output.contains("reattach_scope"));
+            assert!(!output.contains("reattach_capability"));
+            assert!(!output.contains(scope));
+            assert!(!output.contains(&capability));
+        }
+    }
+
+    #[test]
+    fn reattach_replay_is_bound_to_the_connection_scope() {
+        let native = FakeNative::normal();
+        let (_temp, runtime, _) = connected_runtime(native.clone());
+        let (connection, _) = reattach_connection(&runtime, &"a".repeat(64), None);
+        let request = reattach_request();
+        let opened = runtime.handle(&connection, request.clone());
+        assert_eq!(opened["outcome"], "completed");
+        let resume_capability = opened["task"]["resume_capability"].as_str().unwrap();
+        confirm_new_capability(&runtime, &connection, resume_capability.into());
+        assert_eq!(
+            runtime.handle(&connection, request.clone())["outcome"],
+            "completed"
+        );
+        assert_eq!(native.calls.load(Ordering::Relaxed), 1);
+
+        let (resumed, ack) =
+            reattach_connection(&runtime, &"b".repeat(64), Some(resume_capability));
+        assert!(ack.resumed);
+        assert_eq!(resumed.task_id().unwrap(), connection.task_id().unwrap());
+        confirm_new_capability(&runtime, &resumed, ack.resume_capability.unwrap());
+
+        let denied = runtime.handle(&resumed, request);
+        assert_eq!(denied["outcome"], "not_started");
+        assert_eq!(denied["error"]["code"], "reattach_unavailable");
+        assert!(denied.get("result").is_none());
+        assert_eq!(native.calls.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn invalid_request_uses_a_schema_valid_fallback_id() {
         let (_temp, runtime, connection) = connected_runtime(FakeNative::normal());
@@ -3569,7 +3805,7 @@ mod tests {
             .unwrap()
             .parse::<Uuid>()
             .unwrap();
-        let hash = request_hash(RpcMethod::BrowserOpen, &params);
+        let hash = request_hash(RpcMethod::BrowserOpen, &params, None);
         let BeginDecision::Cached(cached) = runtime
             .journal
             .begin_mutation(task_id, key, RpcMethod::BrowserOpen, &hash)
@@ -4311,7 +4547,7 @@ mod tests {
                 task_id,
                 action_key,
                 RpcMethod::BrowserAct,
-                &request_hash(RpcMethod::BrowserAct, &action_params),
+                &request_hash(RpcMethod::BrowserAct, &action_params, None),
             )
             .unwrap()
             .unwrap()
@@ -4414,7 +4650,7 @@ mod tests {
                 task_id,
                 commit_key,
                 RpcMethod::BrowserCommit,
-                &request_hash(RpcMethod::BrowserCommit, &commit_params),
+                &request_hash(RpcMethod::BrowserCommit, &commit_params, None),
             )
             .unwrap();
         assert!(matches!(
@@ -4462,6 +4698,7 @@ mod tests {
                         "expected_page_revision": 7,
                         "actions": [{"kind": "click", "ref": "e9", "expect_download": false}]
                     }),
+                    None,
                 ),
             )
             .unwrap()
@@ -4502,7 +4739,7 @@ mod tests {
                 task_id,
                 commit_key,
                 RpcMethod::BrowserCommit,
-                &request_hash(RpcMethod::BrowserCommit, &commit_params),
+                &request_hash(RpcMethod::BrowserCommit, &commit_params, None),
             )
             .unwrap()
             .unwrap()
@@ -5001,7 +5238,7 @@ mod tests {
                 task_id,
                 remove_key,
                 RpcMethod::BrowserProfile,
-                &request_hash(RpcMethod::BrowserProfile, &remove_params),
+                &request_hash(RpcMethod::BrowserProfile, &remove_params, None),
             )
             .unwrap()
             .unwrap()

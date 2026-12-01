@@ -162,10 +162,11 @@ export class HandoffController {
   pause(): Promise<void> {
     return this.serialize(async () => {
       const barrier = this.scheduler.pause();
+      const keptTabs = this.ownership.clearKeptTabs();
       await mutateState((state) => {
         state.paused = true;
       });
-      await barrier;
+      await Promise.all([barrier, keptTabs]);
       // A Resume can run while this waits outside the chain; announce Pause only if it still holds.
       if ((await readState()).paused) this.emit("pause_changed", { paused: true });
     });

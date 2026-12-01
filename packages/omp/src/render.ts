@@ -217,6 +217,10 @@ function operationCardComponent(card: OperationCard, expanded: boolean, theme: R
 function describeCall(method: ToolMethod, args: Record<string, unknown>): { title: string; meta?: string } {
   switch (method) {
     case "browser_open":
+      if (args.mode === "reattach") {
+        const tabId = fieldNumber(args, "tab_id");
+        return { title: "Reattach kept tab", ...(tabId === undefined ? {} : { meta: `tab ${tabId}` }) };
+      }
       return fieldString(args, "mode") === "adopt_active"
         ? { title: "Adopt active tab", meta: "explicit task ownership" }
         : fieldString(args, "placement") === "new_window"
@@ -487,6 +491,7 @@ function summarizeResult(
   }
   switch (method) {
     case "browser_open":
+      if (args.mode === "reattach") return "Kept tab reattached";
       return fieldString(args, "mode") === "adopt_active"
         ? "Active tab adopted"
         : fieldString(args, "placement") === "new_window"

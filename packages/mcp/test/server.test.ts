@@ -52,10 +52,15 @@ describe("AgentTab MCP surface", () => {
     expect(JSON.stringify(STANDARD_TOOLS.find((tool) => tool.name === "browser_handoff")!.inputSchema)).toContain("challenge_cleared");
   });
 
-  test("browser_open advertises task-owned background window creation", () => {
+  test("browser_open advertises background windows and ID-only reattach", () => {
     const openTool = STANDARD_TOOLS.find((tool) => tool.name === "browser_open")!;
     expect(JSON.stringify(openTool.inputSchema)).toContain("\"new_window\"");
     expect(JSON.stringify(openTool.inputSchema)).toContain("\"background\":{\"const\":true}");
+    const reattach = (openTool.inputSchema.oneOf as Array<Record<string, unknown>>).find(
+      (variant) => (variant.properties as Record<string, { const?: string }>).mode.const === "reattach",
+    );
+    expect(reattach?.required).toEqual(["mode", "tab_id"]);
+    expect(Object.keys(reattach?.properties ?? {})).toEqual(["mode", "tab_id"]);
   });
 
   test("browser_finish advertises provenance-aware cleanup controls", () => {
@@ -178,7 +183,7 @@ describe("AgentTab MCP surface", () => {
     expect(entries).toEqual([{ line: "12345678" }]);
   });
 
-  test("default session confirms its initial resume capability before the next tool call", async () => {
+  test("default MCP session creates, confirms and explicitly keeps with a legacy Core host", async () => {
     const root = mkdtempSync(join(tmpdir(), "agenttab-mcp-"));
     const endpoint = join(root, "agenttab.sock");
     const previousSocket = process.env.AGENTTAB_SOCKET;
@@ -191,6 +196,7 @@ describe("AgentTab MCP surface", () => {
       socket.on("data", (chunk) => {
         for (const value of decoder.push(chunk) as Array<Record<string, unknown>>) {
           if (value.kind === "connect") {
+            expect(value).not.toHaveProperty("reattach_capability");
             socket.write(encodeFrame({
               protocol: "agenttab.rpc",
               version: 1,
@@ -207,7 +213,17 @@ describe("AgentTab MCP surface", () => {
               kind: "resume_confirmed",
               connection_id: value.connection_id,
             }));
+          } else if (value.method === "agenttab.status") {
+            socket.write(encodeFrame({
+              protocol: "agenttab.rpc",
+              version: 1,
+              request_id: value.request_id,
+              ok: true,
+              outcome: "completed",
+              result: { state: "ready" },
+            }));
           } else {
+            expect(value.kind).toBeUndefined();
             methods.push(String(value.method));
             socket.write(encodeFrame({
               protocol: "agenttab.rpc",
@@ -215,7 +231,9 @@ describe("AgentTab MCP surface", () => {
               request_id: value.request_id,
               ok: true,
               outcome: "completed",
-              result: value.method === "browser_tabs" ? { tabs: [] } : { tab_id: 1 },
+              result: value.method === "browser_tabs" ? { tabs: [] }
+                : value.method === "agenttab.finish" ? { finished: true, closed_tab_ids: [], retained_tab_ids: [1] }
+                : { tab_id: 1 },
               ...(methods.length === 1
                 ? {
                   task: {
@@ -268,7 +286,18 @@ describe("AgentTab MCP surface", () => {
           task_id: "018f22b2-4126-7c1a-8c31-3f45a783da44",
         },
       });
-      expect(methods).toEqual(["browser_open", "browser_tabs"]);
+      const reattach = await server.handle({
+        jsonrpc: "2.0", id: 3, method: "tools/call",
+        params: { name: "browser_open", arguments: { mode: "reattach", tab_id: 1 } },
+      }) as Record<string, unknown>;
+      expect(reattach.isError).toBe(true);
+      expect(JSON.stringify(reattach)).toContain("reattach_unavailable");
+      const finish = await server.handle({
+        jsonrpc: "2.0", id: 4, method: "tools/call",
+        params: { name: "browser_finish", arguments: { disposition: "keep" } },
+      }) as Record<string, unknown>;
+      expect(finish.structuredContent).toMatchObject({ retained_tab_ids: [1] });
+      expect(methods).toEqual(["browser_open", "browser_tabs", "agenttab.finish"]);
     } finally {
       server?.close();
       await new Promise<void>((resolve) => nativeServer.close(() => resolve()));

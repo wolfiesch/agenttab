@@ -82,6 +82,10 @@ pub trait NativeEventSink: Send + Sync {
     ) -> Result<NativeEventResult, String>;
 }
 pub trait NativeTransport: Send + Sync {
+    fn supports_kept_tab_reattach(&self) -> bool {
+        false
+    }
+
     fn dispatch(
         &self,
         connection_id: Uuid,
@@ -101,6 +105,7 @@ pub trait NativeTransport: Send + Sync {
         _task_id: Uuid,
         _disposition: FinishDisposition,
         _keep_tab_ids: &[u64],
+        _reattach_scope: Option<&str>,
         _timeout: Duration,
     ) -> Result<NativeTaskFinish, NativeError> {
         Err(NativeError::Protocol(
@@ -117,6 +122,7 @@ pub struct StdioNative {
     lifecycle: Arc<Lifecycle>,
     event_sink: RwLock<Option<Arc<dyn NativeEventSink>>>,
     disconnected: AtomicBool,
+    kept_tab_reattach: AtomicBool,
 }
 
 impl std::fmt::Debug for StdioNative {
@@ -137,6 +143,7 @@ impl StdioNative {
             lifecycle,
             event_sink: RwLock::new(None),
             disconnected: AtomicBool::new(true),
+            kept_tab_reattach: AtomicBool::new(false),
         })
     }
 
@@ -145,12 +152,14 @@ impl StdioNative {
             let value = match read_frame(&mut reader, EXTENSION_TO_HOST_MAX_BYTES) {
                 Ok(Some(value)) => value,
                 Ok(None) => {
+                    self.kept_tab_reattach.store(false, Ordering::Release);
                     self.reconcile_extension_disconnect("native messaging stream closed");
                     self.lifecycle.extension_disconnected();
                     self.fail_all(NativeError::Disconnected);
                     return Ok(());
                 }
                 Err(error) => {
+                    self.kept_tab_reattach.store(false, Ordering::Release);
                     self.reconcile_extension_disconnect("native messaging stream failed");
                     self.lifecycle.terminal(error.to_string());
                     self.fail_all(NativeError::Protocol(error.to_string()));
@@ -158,6 +167,7 @@ impl StdioNative {
                 }
             };
             if let Err(error) = self.handle_inbound(value) {
+                self.kept_tab_reattach.store(false, Ordering::Release);
                 self.reconcile_extension_disconnect("native protocol failed");
                 self.lifecycle.terminal(error.to_string());
                 self.fail_all(NativeError::Protocol(error.to_string()));
@@ -199,6 +209,8 @@ impl StdioNative {
                     sink.reconcile(&hello.inventory, &hello.staged_commits)
                         .map_err(ProtocolError::InvalidNativeEvent)?;
                 }
+                self.kept_tab_reattach
+                    .store(hello.supports_kept_tab_reattach(), Ordering::Release);
                 self.disconnected.store(false, Ordering::Release);
                 self.lifecycle.complete_reconciliation(hello.paused);
                 let state = if hello.paused {
@@ -239,6 +251,7 @@ impl StdioNative {
                         self.lifecycle.set_paused(event.paused);
                     }
                     NativeEventPayload::ExtensionDisconnected(_) => {
+                        self.kept_tab_reattach.store(false, Ordering::Release);
                         self.lifecycle.extension_disconnected();
                         self.fail_all(NativeError::Disconnected);
                     }
@@ -326,6 +339,10 @@ impl StdioNative {
 }
 
 impl NativeTransport for StdioNative {
+    fn supports_kept_tab_reattach(&self) -> bool {
+        !self.disconnected.load(Ordering::Acquire) && self.kept_tab_reattach.load(Ordering::Acquire)
+    }
+
     fn dispatch(
         &self,
         connection_id: Uuid,
@@ -414,6 +431,7 @@ impl NativeTransport for StdioNative {
         task_id: Uuid,
         disposition: FinishDisposition,
         keep_tab_ids: &[u64],
+        reattach_scope: Option<&str>,
         timeout: Duration,
     ) -> Result<NativeTaskFinish, NativeError> {
         if self.disconnected.load(Ordering::Acquire) {
@@ -429,6 +447,7 @@ impl NativeTransport for StdioNative {
             task_id,
             disposition,
             keep_tab_ids,
+            reattach_scope.filter(|_| self.supports_kept_tab_reattach()),
         )) {
             self.pending.lock().remove(&request_id);
             return Err(NativeError::Transport(error.to_string()));
@@ -645,12 +664,20 @@ mod tests {
 
     #[test]
     fn finish_refusal_keeps_the_extension_error() {
-        let lifecycle = Arc::new(Lifecycle::default());
-        lifecycle.begin_reconciliation();
-        lifecycle.complete_reconciliation(false);
         let output = SharedWriter::default();
-        let native = StdioNative::new(output.clone(), lifecycle);
-        native.disconnected.store(false, Ordering::Release);
+        let native = StdioNative::new(output.clone(), Arc::new(Lifecycle::default()));
+        native
+            .handle_inbound(json!({
+                "protocol": NATIVE_PROTOCOL,
+                "version": PROTOCOL_VERSION,
+                "kind": "hello",
+                "extension_version": "2.0.0+kept-tab-reattach-v1",
+                "inventory": [],
+                "paused": false,
+                "staged_commits": [],
+            }))
+            .unwrap();
+        assert!(native.supports_kept_tab_reattach());
         let task_id = Uuid::now_v7();
         let finishing = {
             let native = native.clone();
@@ -659,6 +686,7 @@ mod tests {
                     task_id,
                     FinishDisposition::Auto,
                     &[99],
+                    Some("a0".repeat(32).as_str()),
                     Duration::from_secs(5),
                 )
             })
@@ -667,9 +695,9 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         let command = loop {
             let bytes = output.bytes.lock().clone();
-            if let Ok(Some(command)) =
-                read_frame(&mut bytes.as_slice(), HOST_TO_EXTENSION_MAX_BYTES)
-            {
+            let mut frames = bytes.as_slice();
+            let _ = read_frame(&mut frames, HOST_TO_EXTENSION_MAX_BYTES).unwrap();
+            if let Ok(Some(command)) = read_frame(&mut frames, HOST_TO_EXTENSION_MAX_BYTES) {
                 break command;
             }
             assert!(
@@ -679,6 +707,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(command["kind"], "finish_task");
+        assert_eq!(command["reattach_scope"], "a0".repeat(32));
         native
             .handle_inbound(json!({
                 "protocol": NATIVE_PROTOCOL,
@@ -703,6 +732,82 @@ mod tests {
             }
             other => panic!("expected the extension's refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn legacy_extension_finishes_explicit_keep_without_reattach_scope() {
+        let output = SharedWriter::default();
+        let native = StdioNative::new(output.clone(), Arc::new(Lifecycle::default()));
+        native
+            .handle_inbound(json!({
+                "protocol": NATIVE_PROTOCOL,
+                "version": PROTOCOL_VERSION,
+                "kind": "hello",
+                "extension_version": "2.0.0",
+                "inventory": [],
+                "paused": false,
+                "staged_commits": [],
+            }))
+            .unwrap();
+        assert!(!native.supports_kept_tab_reattach());
+        let task_id = Uuid::now_v7();
+        let finishing = {
+            let native = native.clone();
+            std::thread::spawn(move || {
+                native.finish_task(
+                    task_id,
+                    FinishDisposition::Keep,
+                    &[99],
+                    Some("a0".repeat(32).as_str()),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let command = loop {
+            let bytes = output.bytes.lock().clone();
+            let mut frames = bytes.as_slice();
+            assert_eq!(
+                read_frame(&mut frames, HOST_TO_EXTENSION_MAX_BYTES)
+                    .unwrap()
+                    .unwrap()["kind"],
+                "ready"
+            );
+            if let Ok(Some(command)) = read_frame(&mut frames, HOST_TO_EXTENSION_MAX_BYTES) {
+                break command;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "finish_task was not sent"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            command,
+            json!({
+                "protocol": NATIVE_PROTOCOL,
+                "version": PROTOCOL_VERSION,
+                "kind": "finish_task",
+                "request_id": command["request_id"],
+                "task_id": task_id,
+                "disposition": "keep",
+                "keep_tab_ids": [99]
+            })
+        );
+        native
+            .handle_inbound(json!({
+                "protocol": NATIVE_PROTOCOL,
+                "version": PROTOCOL_VERSION,
+                "kind": "response",
+                "request_id": command["request_id"],
+                "outcome": "completed",
+                "result": {
+                    "task_id": task_id, "finished": true,
+                    "closed_tab_ids": [], "retained_tab_ids": [99],
+                }
+            }))
+            .unwrap();
+        assert_eq!(finishing.join().unwrap().unwrap().retained_tab_ids, [99]);
     }
 
     #[test]

@@ -17,6 +17,8 @@ export interface TaskRecord {
   groupId: number | null;
   tabIds: number[];
   createdTabIds: number[];
+  /** A reserved reattach is never in tabIds until its Chrome document has been validated. */
+  pendingReattachTabId?: number;
   color: TaskColor;
   state: TaskState;
   createdAt: number;
@@ -238,6 +240,7 @@ function parseState(value: unknown): ExtensionState | null {
         Array.isArray(task.createdTabIds) &&
         task.createdTabIds.every((tabId) => finiteInteger(tabId))
       )) ||
+      !(task.pendingReattachTabId === undefined || finiteInteger(task.pendingReattachTabId, 1)) ||
       !taskColors.includes(task.color as TaskColor) ||
       !["working", "needs_user", "completed"].includes(String(task.state)) ||
       !finiteInteger(task.createdAt) ||
@@ -255,6 +258,7 @@ function parseState(value: unknown): ExtensionState | null {
     if (
       new Set(tabIds).size !== tabIds.length ||
       (task.groupId === null && tabIds.length > 0) ||
+      (finiteInteger(task.pendingReattachTabId, 1) && tabIds.includes(task.pendingReattachTabId)) ||
       tabIds.some((tabId) => assignedTabIds.has(tabId)) ||
       (task.groupId !== null && assignedGroupIds.has(task.groupId as number))
     ) {
@@ -413,6 +417,10 @@ async function loadInitialState(): Promise<ExtensionState> {
   if (Object.hasOwn(stored, STATE_KEY)) {
     const existing = parseState(stored[STATE_KEY]);
     if (!existing) throw new Error("Persisted AgentTab state is malformed");
+    for (const task of Object.values(existing.tasks)) {
+      // An interrupted claim cannot be resumed without the worker's document watch.
+      delete task.pendingReattachTabId;
+    }
     if (!jsonEquivalent(stored[STATE_KEY], existing)) {
       await chrome.storage.local.set({ [STATE_KEY]: existing });
     }
@@ -459,23 +467,47 @@ export async function readState(): Promise<ExtensionState> {
 export function mutateState<T>(
   mutator: (state: ExtensionState) => T | Promise<T>,
 ): Promise<T> {
+  return enqueueStateMutation(mutator);
+}
+
+/** Writes a non-authorizing reservation, then validates and publishes under one mutation gate. */
+export function stageReattach<T>(
+  reserve: (state: ExtensionState) => void,
+  validate: (state: ExtensionState) => Promise<T>,
+): Promise<T> {
+  return enqueueStateMutation(validate, reserve);
+}
+
+async function persistState(state: ExtensionState): Promise<ExtensionState> {
+  // Keep the cache isolated from objects retained by the mutator/caller,
+  // matching Chrome storage's structured-clone boundary without a readback.
+  const verified = parseState(structuredClone(state));
+  if (!verified || !jsonEquivalent(verified, state)) {
+    throw new Error("AgentTab state mutation produced malformed state");
+  }
+  await chrome.storage.local.set({ [STATE_KEY]: state });
+  return verified;
+}
+
+function enqueueStateMutation<T>(
+  mutator: (state: ExtensionState) => T | Promise<T>,
+  reserve?: (state: ExtensionState) => void,
+): Promise<T> {
   const operation = mutationQueue.then(async () => {
     const state = await initializeState();
-    // initializeState returns a clone, so the cached value remains a stable
-    // baseline while the mutator works without another whole-state clone.
     const before = initializedState;
-    const result = await mutator(state);
-    if (before && jsonEquivalent(before, state)) return result;
-    // Keep the cache isolated from objects retained by the mutator/caller,
-    // matching Chrome storage's structured-clone boundary without a readback.
-    const persisted = structuredClone(state);
-    const verified = parseState(persisted);
-    if (!verified || !jsonEquivalent(verified, state)) {
-      throw new Error("AgentTab state mutation produced malformed state");
+    reserve?.(state);
+    try {
+      if (reserve) await persistState(state);
+      const result = await mutator(state);
+      if (reserve || !before || !jsonEquivalent(before, state)) {
+        initializedState = await persistState(state);
+      }
+      return result;
+    } catch (error) {
+      if (reserve && before) await chrome.storage.local.set({ [STATE_KEY]: before }).catch(() => undefined);
+      throw error;
     }
-    await chrome.storage.local.set({ [STATE_KEY]: state });
-    initializedState = verified;
-    return result;
   });
   mutationQueue = operation.then(
     () => undefined,

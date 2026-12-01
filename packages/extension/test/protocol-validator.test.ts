@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { NATIVE_PROTOCOL, parseCommand, PROTOCOL_VERSION } from "../src/protocol";
+import { NATIVE_PROTOCOL, nativeHello, parseCommand, parseInboundNativeMessage, PROTOCOL_VERSION, type NativeFinishTask } from "../src/protocol";
 
 const ID = "018f47b8-2f80-7c20-9c77-f8a38c9e621e";
 
@@ -49,6 +49,49 @@ describe("native protocol reliability contracts", () => {
       tab_id: 1,
       condition: { kind: "download", after: "" },
     }))).toThrow();
+  });
+});
+
+describe("native kept-tab reattach protocol", () => {
+  const scope = "a".repeat(64);
+
+  test("advertises support without adding fields to the legacy hello envelope", () => {
+    expect(nativeHello("2.0.0", [], false, [])).toEqual({
+      protocol: NATIVE_PROTOCOL, version: PROTOCOL_VERSION, kind: "hello",
+      extension_version: "2.0.0+kept-tab-reattach-v1",
+      inventory: [], paused: false, staged_commits: [],
+    });
+  });
+
+  test("requires the exact reattach shape and Chrome tab ID range", () => {
+    const params = { mode: "reattach", tab_id: 2_147_483_647, reattach_scope: scope };
+    expect(parseCommand(command("browser_open", params)).params).toEqual(params);
+    for (const invalid of [
+      { mode: "reattach", tab_id: 1 },
+      { ...params, tab_id: 0 },
+      { ...params, tab_id: 2_147_483_648 },
+      { ...params, reattach_scope: scope.toUpperCase() },
+      { ...params, reattach_scope: `${scope}\n` },
+      { ...params, background: true },
+      { ...params, constructor: "unexpected" },
+      { mode: "create", reattach_scope: scope },
+      { mode: "adopt_active", reattach_scope: scope },
+    ]) {
+      expect(() => parseCommand(command("browser_open", invalid))).toThrow();
+    }
+  });
+
+  test("accepts an optional scope only on the trusted finish envelope", () => {
+    const finish: NativeFinishTask = {
+      protocol: NATIVE_PROTOCOL, version: PROTOCOL_VERSION, kind: "finish_task",
+      request_id: ID, task_id: ID, disposition: "keep", keep_tab_ids: [],
+    };
+    expect(parseInboundNativeMessage(finish)).toEqual(finish);
+    expect(parseInboundNativeMessage({ ...finish, reattach_scope: scope })).toEqual({
+      ...finish, reattach_scope: scope,
+    });
+    expect(() => parseInboundNativeMessage({ ...finish, reattach_scope: "" })).toThrow();
+    expect(() => parseInboundNativeMessage({ ...finish, params: { reattach_scope: scope } })).toThrow();
   });
 });
 

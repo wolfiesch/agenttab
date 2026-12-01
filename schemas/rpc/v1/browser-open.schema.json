@@ -30,6 +30,15 @@
       "required": ["mode"],
       "properties": { "mode": { "const": "adopt_active" } },
       "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["mode", "tab_id"],
+      "properties": {
+        "mode": { "const": "reattach" },
+        "tab_id": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+      },
+      "additionalProperties": false
     }
   ]
 }
