@@ -852,9 +852,14 @@ export class OwnershipLedger {
     const existingGroupId = refreshedTask?.groupId ?? undefined;
     let tabCount: number;
     try {
+      // A new group defaults to Chrome's current window, which can be a popup or app window; pin it to the tab's own window.
       const groupId = await chrome.tabs.group({
         tabIds: [tabId],
-        ...(existingGroupId !== undefined ? { groupId: existingGroupId } : {}),
+        ...(existingGroupId !== undefined
+          ? { groupId: existingGroupId }
+          : before.windowId !== undefined
+            ? { createProperties: { windowId: before.windowId } }
+            : {}),
       });
       const previewTask = refreshedTask ?? this.newTask(taskId, name, groupId);
       await chrome.tabGroups.update(groupId, {

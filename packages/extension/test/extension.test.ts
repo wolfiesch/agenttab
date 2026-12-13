@@ -101,6 +101,7 @@ let debuggerCalls: string[];
 let tabStore: Map<number, MockTab>;
 let removedTabIds: number[];
 let failGrouping: boolean;
+let currentWindowType: string;
 let autoCompleteCreatedTabs: boolean;
 let nextTabId: number;
 let nextGroupId: number;
@@ -379,6 +380,7 @@ function installChromeMock(): void {
   tabStore = new Map();
   removedTabIds = [];
   failGrouping = false;
+  currentWindowType = "normal";
   autoCompleteCreatedTabs = true;
   nextTabId = 100;
   nextGroupId = 50;
@@ -629,12 +631,20 @@ function installChromeMock(): void {
           }
           return clone(Array.isArray(tabIds) ? moved : moved[0]);
         },
-        async group(options: { tabIds: number | number[]; groupId?: number }) {
+        async group(options: { tabIds: number | number[]; groupId?: number; createProperties?: { windowId?: number } }) {
           if (failGrouping) throw new Error("grouping unavailable");
+          const targetWindowId = options.createProperties?.windowId;
+          // Like Chrome, a new group without a window lands in the current window and cannot move tabs into a non-normal one.
+          if (options.groupId === undefined && targetWindowId === undefined && currentWindowType !== "normal") {
+            throw new Error("Tabs can only be moved to and from normal windows.");
+          }
           const groupId = options.groupId ?? nextGroupId++;
           for (const tabId of Array.isArray(options.tabIds) ? options.tabIds : [options.tabIds]) {
             const tab = tabStore.get(tabId);
-            if (tab) tab.groupId = groupId;
+            if (tab) {
+              tab.groupId = groupId;
+              if (targetWindowId !== undefined) tab.windowId = targetWindowId;
+            }
           }
           return groupId;
         },
@@ -3849,6 +3859,18 @@ describe("ownership and task isolation", () => {
 
     expect(removedTabIds).toEqual([100]);
     expect((await readState()).tasks).toEqual({});
+  });
+
+  test("groups a new task tab in its own window when the current window is not normal", async () => {
+    const ownership = new OwnershipLedger(new MutationScheduler(), new RevisionTracker(), () => undefined);
+    currentWindowType = "popup";
+
+    const opened = await ownership.open(TASK_A, { mode: "create", url: "https://example.test/new" });
+
+    const tab = tabStore.get(opened.tab_id as number);
+    expect(tab?.windowId).toBe(1);
+    expect(tab?.groupId).toBe((await readState()).tasks[TASK_A]?.groupId ?? undefined);
+    expect(removedTabIds).toEqual([]);
   });
 
   test("creates an unfocused normal window only for an empty task", async () => {
